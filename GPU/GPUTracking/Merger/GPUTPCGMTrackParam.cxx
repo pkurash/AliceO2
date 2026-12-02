@@ -47,6 +47,9 @@ static thread_local bool CADEBUG_CONDITION = true;
 #ifndef GPUCA_GPUCODE
 #include "SimulationDataFormat/ConstMCTruthContainer.h"
 #include "SimulationDataFormat/MCCompLabel.h"
+#ifdef DEBUG_REBUILD_MC
+#include "GPUQAHelper.h"
+#endif
 #endif
 
 #ifndef GPUCA_GPUCODE_DEVICE
@@ -57,14 +60,20 @@ static thread_local bool CADEBUG_CONDITION = true;
 using namespace o2::gpu;
 using namespace o2::tpc;
 
+struct GPUTPCGMTrackParam::ExtrapolationState {
+  float segmentStartChi2, lastFoundX, lastFoundAlpha;
+  uint8_t lastGoodRow, lastExtrapolateRow, lastFoundRow, consecGoodRows, segmentRows;
+  bool revert;
+};
+
 template <bool rebuiltKernel, bool retryAttempt>
-GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* tmpRows, int32_t iTrk, int32_t& GPUrestrict() N, int32_t& GPUrestrict() NTolerated, float& GPUrestrict() Alpha, GPUTPCGMMergedTrack& GPUrestrict() track)
+GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* GPUrestrict() tmpRows, const int32_t iTrk, int32_t& GPUrestrict() N, int32_t& GPUrestrict() NTolerated, float& GPUrestrict() Alpha, GPUTPCGMMergedTrack& GPUrestrict() track)
 {
   constexpr float maxSinPhi = constants::MAX_SIN_PHI;
 
   const GPUParam& GPUrestrict() param = merger.Param();
-  const bool rebuilt = retryAttempt ? param.rec.tpc.rebuildTrackInFit : rebuiltKernel; // The retry runs on the rebuilt tracks if the rebuild is enabled
-  const float maxSinForUpdate = param.rec.tpc.maxSinPhiForFitUpdate;
+  GPUCA_RTC_CONSTEXPR const bool rebuilt = retryAttempt ? GPUCA_GET_CONSTEXPR(param.rec.tpc, rebuildTrackInFit) : rebuiltKernel; // The retry runs on the rebuilt tracks if the rebuild is enabled
+  GPUCA_RTC_CONSTEXPR const float maxSinForUpdate = GPUCA_GET_CONSTEXPR(param.rec.tpc, maxSinPhiForFitUpdate);
   GPUTPCGMMergedTrackHit* GPUrestrict() clusters = merger.Clusters() + track.FirstClusterRef();
 
   GPUdEdx dEdx, dEdxAlt;
@@ -73,43 +82,43 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
   prop.SetMaterialTPC();
   prop.SetPolynomialField(&param.polynomialField);
   prop.SetMaxSinPhi(maxSinPhi);
-  if ((param.rec.tpc.rebuildTrackInFit && !rebuilt) || param.rec.tpc.mergerInterpolateErrors) { // Both the rebuild ways and the interpolation-rejection ways fill the interpolation
-    for (uint32_t i = 0; i < interpolation.size; i++) {                                         // TODO: Tune the zeroing range
+  if GPUCA_RTC_CONSTEXPR ((GPUCA_GET_CONSTEXPR(param.rec.tpc, rebuildTrackInFit) && !rebuilt) || GPUCA_GET_CONSTEXPR(param.rec.tpc, mergerInterpolateErrors)) { // Both the rebuild ways and the interpolation-rejection ways fill the interpolation
+    for (uint32_t i = 0; i < interpolation.size; i++) {                                                                                                         // TODO: Tune the zeroing range
       interpolation.hit[i].markInvalid();
     }
   }
-  if (param.rec.tpc.rebuildTrackInFit && !rebuilt) {
+  if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(param.rec.tpc, rebuildTrackInFit) && !rebuilt) {
     merger.TrackRebuildHelper()[iTrk].highInclRowLow = merger.TrackRebuildHelper()[iTrk].highInclRowHigh = 255;
   }
 
-  const int32_t nWays = param.rec.tpc.nWays;
+  GPUCA_RTC_CONSTEXPR const int8_t nWays = GPUCA_GET_CONSTEXPR(param.rec.tpc, nWays);
   const int32_t maxN = N;
-  if (rebuilt && maxN > 0 && param.par.continuousTracking && !track.CCE() && !track.Looper()) { // The rebuilt track can have other first / last clusters than the track the Z shift was computed for
+  if (rebuilt && param.par.continuousTracking && !track.CCE() && !track.Looper()) { // The rebuilt track can have other first / last clusters than the track the Z shift was computed for
     const float t0 = merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear[clusters[0].num].getTime(), tN = merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear[clusters[maxN - 1].num].getTime();
     ConstrainZ(merger, clusters[0].sector, CAMath::Max(t0, tN), CAMath::Min(t0, tN));
   }
   int32_t ihitStart = 0;
-  int32_t ihitStartInterpolateReject = 0; // First hit of the interpolation rejection way, the hits beyond are not covered by its search for adjacent clusters
+  int32_t ihitStartInterpolateReject = 0;
   int32_t interpolatedStart = 0;
   float covYYUpd = 0.f;
   float deltaZ = 0.f;
-  const int32_t wayRebuildStart = param.rec.tpc.mergerInitial3wayFit ? 2 : 0;
-  const bool adjacentInRebuild = param.rec.tpc.rebuildTrackInFit && !param.rec.tpc.mergerInterpolateErrors;
+  GPUCA_RTC_CONSTEXPR const int8_t wayRebuildStart = GPUCA_GET_CONSTEXPR(param.rec.tpc, mergerInitial3wayFit) ? 2 : 0;
+  GPUCA_RTC_CONSTEXPR const bool adjacentInRebuild = GPUCA_GET_CONSTEXPR(param.rec.tpc, rebuildTrackInFit) && !GPUCA_GET_CONSTEXPR(param.rec.tpc, mergerInterpolateErrors);
   const int8_t adjacentLeg = 1 + (track.Leg() == 0);
 
-  for (int32_t iWay = rebuilt ? (wayRebuildStart + 2) : 0; iWay < nWays; iWay++) { // TODO DR: Unrolling has no performance improvement on GPU, why?
-    GPUbarrierWarp();                                                              // TODO: Validate on different GPUs, check if we should do similar things in other places
-    int32_t nMissed = 0, nMissedHard = 0;                                          // nMissed: cluster rejected, fit failure. nMissedHard: also propagation failure / high incl.
-    float sumInvSqrtCharge = 0.f;                                                  // TODO: Compute in first iteration and store!
-    int32_t nAvgCharge = 0;
+  for (int8_t iWay = rebuilt ? (wayRebuildStart + 2) : 0; iWay < nWays; iWay++) { // TODO DR: Unrolling has no performance improvement on GPU, why?
+    GPUbarrierWarpAlive();                                                        // TODO: Validate on different GPUs, check if we should do similar things in other places
+    int16_t nMissed = 0, nMissedHard = 0;                                         // nMissed: cluster rejected, fit failure. nMissedHard: also propagation failure / high incl.
+    float sumInvSqrtCharge = 0.f;                                                 // TODO: Compute in first iteration and store!
+    int16_t nAvgCharge = 0;
 
-    int32_t resetT0 = CAMath::Max(10, CAMath::Min<int32_t>(40, 150.f / CAMath::Abs(mP[4])));
+    int16_t resetT0 = CAMath::Max(10, CAMath::Min<int32_t>(40, 150.f / CAMath::Abs(mP[4])));
     const bool refit = (nWays == 1 || iWay >= 1);
     const bool finalOutInFit = iWay >= nWays - 2;
     const bool finalFit = iWay == nWays - 1;
 
     if (iWay && finalFit) {
-      StoreOuter(&track.OuterParam(), rebuilt && iWay == wayRebuildStart + 2 ? Alpha : prop.GetAlpha()); // In the first way of the rebuilt pass, prop is not yet initialized
+      StoreOuter(&track.OuterParam(), rebuilt && iWay == wayRebuildStart + 2 ? Alpha : prop.GetAlpha());
     }
 
     ResetCovariance();
@@ -126,7 +135,8 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
     bool fitBroken = false;
     float lastUpdateX = -1;
     const bool inFlyDirection = iWay & 1;
-    const int32_t wayDirection = (iWay & 1) ? -1 : 1;
+    const int8_t wayDirection = (iWay & 1) ? -1 : 1;
+    const bool searchSkippedHits = param.rec.tpc.rebuildTrackInFit && iWay == wayRebuildStart + 1 && (param.rec.tpc.rebuildTrackMaxNonIntCov > 0 ? !(param.rec.tpc.disableRebuildAttachment & 4) : adjacentInRebuild); // Search at the interpolated position for hits the fit skips or stops at. With maxNonIntCov 0 no one-sided candidates, only the adjacent search
 
     if (param.rec.tpc.mergerInterpolateErrors && iWay == nWays - 2) {
       ihitStartInterpolateReject = ihitStart;
@@ -137,7 +147,7 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
       }
       lastIndexRow = clusters[ihit].row;
       lastIndexSector = clusters[ihit].sector;
-      if (!param.rec.tpc.rebuildTrackInFit || rebuilt) {
+      if GPUCA_RTC_CONSTEXPR (!GPUCA_GET_CONSTEXPR(param.rec.tpc, rebuildTrackInFit) || rebuilt) {
         if ((param.rec.tpc.trackFitAbortNMissedHits > 0 && nMissed >= param.rec.tpc.trackFitAbortNMissedHits) || nMissedHard >= param.rec.tpc.trackFitAbortNMissedHitsHard) { // Too many missed hits in a row, abort this way and drop the remaining hits
           CADEBUG(printf("\tAborting at hit %d: %d, %d hits rejected\n", ihit, nMissed, nMissedHard));
           if (finalOutInFit) {
@@ -156,19 +166,19 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
 
       const bool allowChangeClusters = finalOutInFit && (nWays == 1 || ((iWay & 1) ? (ihit <= CAMath::Max(maxN / 2, maxN - 30)) : (ihit >= CAMath::Min(maxN / 2, 30))));
 
-      int32_t ihitMergeFirst = ihit;
+      const int32_t ihitMergeFirst = ihit;
       uint8_t clusterState = clusters[ihit].state;
       const float clAlpha = param.Alpha(clusters[ihit].sector);
       float xx, yy, zz;
-      const int32_t currentClusterStatus = MergeDoubleRowClusters(ihit, wayDirection, clusters, merger, prop, xx, yy, zz, maxN, clAlpha, clusterState, (param.rec.tpc.rebuildTrackInFit && !param.rec.tpc.mergerInterpolateErrors) ? rebuilt : allowChangeClusters);
+      const int8_t currentClusterStatus = MergeDoubleRowClusters(ihit, wayDirection, clusters, merger, prop, xx, yy, zz, maxN, clAlpha, clusterState, (param.rec.tpc.rebuildTrackInFit && !param.rec.tpc.mergerInterpolateErrors) ? rebuilt : allowChangeClusters);
       // TODO: Check about tracks who have clusters in the same row multiple times in different sectors
 
       const auto& cluster = clusters[ihit];
-      CADEBUG(printf("\tSector %2d %11sTrack   Alpha %8.3f %s, X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f) %28s    ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f\n", (int32_t)cluster.sector, "", prop.GetAlpha(), (CAMath::Abs(prop.GetAlpha() - clAlpha) < 0.01 ? "   " : " R!"), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), "", sqrtf(mC[0]), sqrtf(mC[2]), sqrtf(mC[5]), sqrtf(mC[14]), mC[10]));
+      CADEBUG(printf("\tSector %2d %11sTrack   Alpha %8.3f %s, X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f) %28s    ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f\n", (int32_t)cluster.sector, "", prop.GetAlpha(), (CAMath::Abs(prop.GetAlpha() - clAlpha) < 0.01 ? "   " : " R!"), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), "", sqrtf(CAMath::Max(0.f, mC[0])), sqrtf(CAMath::Max(0.f, mC[2])), sqrtf(CAMath::Max(0.f, mC[5])), sqrtf(CAMath::Max(0.f, mC[14])), mC[10]));
       CADEBUG(printf("\tHit %3d/%3d Row %3d: Cluster Alpha %8.3f %3d, X %8.3f - Y %8.3f, Z %8.3f (Missed %d, %d)\n", ihit, maxN, (int32_t)clusters[ihit].row, clAlpha, (int32_t)clusters[ihit].sector, xx, yy, zz, nMissed, nMissedHard));
 
-      const int32_t rowGap = lastPropagateRow == 255 ? 0 : CAMath::Max(0, CAMath::Abs(cluster.row - lastPropagateRow) - 1);
-      if (rebuilt) {
+      const uint8_t rowGap = lastPropagateRow == 255 ? 0 : CAMath::Max(0, CAMath::Abs(cluster.row - lastPropagateRow) - 1);
+      if GPUCA_RTC_CONSTEXPR (rebuilt) {
         interpolationIndex = ihit;
       } else if ((uint32_t)interpolationIndex >= interpolation.size) { // covers all indices of the row gap, since they are monotonic
         merger.raiseError(GPUErrors::ERROR_MERGER_INTERPOLATION_OVERFLOW, interpolationIndex, interpolation.size);
@@ -178,14 +188,14 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
 
       uint8_t dEdxSubThresholdRow = 255;
       if (rowGap) {
-        const bool dodEdx = param.dodEdxEnabled && param.rec.tpc.adddEdxSubThresholdClusters && finalFit && CAMath::Abs(cluster.row - lastUpdateRow) == 2 && cluster.sector == lastSector && currentClusterStatus == 0;
+        const bool dodEdx = param.dodEdxEnabled && param.rec.tpc.adddEdxSubThresholdClusters != 0 && finalFit && CAMath::Abs(cluster.row - lastUpdateRow) == 2 && cluster.sector == lastSector && currentClusterStatus == 0;
         const bool crossCE = lastSector != 255 && ((cluster.sector >= GPUTPCGeometry::NSECTORS / 2) != (lastSector >= GPUTPCGeometry::NSECTORS / 2));
         const bool ceOverlap = crossCE && ((cluster.row > lastPropagateRow) != ((clusters[0].row < clusters[maxN - 1].row) ^ (iWay & 1))); // Row gap goes backwards at the CE crossing, these rows were already searched on both sides
         const bool doAttach = (adjacentInRebuild ? (iWay == wayRebuildStart + 1 && !ceOverlap) : (allowChangeClusters && !param.rec.tpc.rebuildTrackInFit)) && !(param.rec.tpc.disableMarkAdjacent & 2);
         const uint8_t doInterpolate = (!param.rec.tpc.rebuildTrackInFit || (param.rec.tpc.disableRebuildAttachment & 2) || ceOverlap) ? 0 : (iWay == wayRebuildStart ? 1 : (iWay == wayRebuildStart + 1 ? 2 : 0));
         if (lastUpdateRow != 255 && (dodEdx || doAttach || doInterpolate)) {
-          int32_t step = cluster.row > lastPropagateRow ? 1 : -1;
-          uint8_t sector = lastSector;
+          const int8_t step = cluster.row > lastPropagateRow ? 1 : -1;
+          const uint8_t sector = lastSector;
 
           for (int32_t iRow = lastPropagateRow + step, index = rebuilt ? interpolationIndex : (interpolationIndex - rowGap * wayDirection); iRow != cluster.row; iRow += step, index += wayDirection) {
             float tmpX, tmpY, tmpZ;
@@ -206,7 +216,7 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
       lastPropagateRow = cluster.row;
 
       auto& inter = interpolation.hit[interpolationIndex];
-      int32_t retValProp = prop.PropagateToXAlpha(xx, clAlpha, inFlyDirection);
+      const int8_t retValProp = prop.PropagateToXAlpha(xx, clAlpha, inFlyDirection);
       if ((retValProp == -2 &&                                                  // Rotation failed, try to bring to new x with old alpha first, rotate, and then propagate to x, alpha
            (prop.PropagateToXAlpha(xx, prop.GetAlpha(), inFlyDirection) != 0 || // Cannot rotate to new alpha at all
             prop.PropagateToXAlpha(xx, clAlpha, inFlyDirection))) ||            // propagation fails nonetheless
@@ -216,17 +226,17 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
         nMissedHard++;
         NTolerated++;
         MarkAdjacentSearch(param, iWay, inter);
-        if (param.rec.tpc.rebuildTrackInFit && iWay == wayRebuildStart + 1 && param.rec.tpc.rebuildTrackMaxNonIntCov > 0 && !(param.rec.tpc.disableRebuildAttachment & 4)) {
+        if (searchSkippedHits) {
           FindBestInterpolatedHit(merger, tmpRows, inter, cluster.sector, cluster.row, deltaZ, sumInvSqrtCharge, nAvgCharge, prop, iTrk, true, adjacentInRebuild && !(param.rec.tpc.disableMarkAdjacent & 1) ? adjacentLeg : 0);
         }
         continue;
       }
       // clang-format off
       CADEBUG(if (!CheckCov()){printf("INVALID COV AFTER PROPAGATE!!!\n");});
-      CADEBUG(printf("\t%21sPropaga Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f)   ---   Res %8.3f %8.3f   ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f   -   PErr %d\n", "", prop.GetAlpha(), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), mP[0] - yy, mP[1] - zz, sqrtf(mC[0]), sqrtf(mC[2]), sqrtf(mC[5]), sqrtf(mC[14]), mC[10], retValProp));
+      CADEBUG(printf("\t%21sPropaga Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f)   ---   Res %8.3f %8.3f   ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f   -   PErr %d\n", "", prop.GetAlpha(), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), mP[0] - yy, mP[1] - zz, sqrtf(CAMath::Max(0.f, mC[0])), sqrtf(CAMath::Max(0.f, mC[2])), sqrtf(CAMath::Max(0.f, mC[5])), sqrtf(CAMath::Max(0.f, mC[14])), mC[10], retValProp));
       // clang-format on
       if (mNDF >= 0 && (mC[0] > param.rec.tpc.trackFitCovLimit || mC[2] > param.rec.tpc.trackFitCovLimit)) {
-        if (param.rec.tpc.rebuildTrackInFit && iWay == wayRebuildStart + 1 && param.rec.tpc.rebuildTrackMaxNonIntCov > 0 && !(param.rec.tpc.disableRebuildAttachment & 4)) {
+        if (searchSkippedHits) {
           InterpolateMissingRows(merger, tmpRows, interpolation, clusters, ihit, interpolationIndex, cluster.row, deltaZ, sumInvSqrtCharge, nAvgCharge, prop, iTrk, adjacentInRebuild && !(param.rec.tpc.disableMarkAdjacent & 1) ? adjacentLeg : 0);
         }
         MarkAdjacentSearch(param, iWay, inter);
@@ -298,7 +308,7 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
         }
       }
 
-      int32_t retValHit = FitHit(merger, tmpRows, iTrk, track, xx, yy, zz, clusterState, clAlpha, iWay, inFlyDirection, deltaZ, lastUpdateX, clusters, prop, inter, dEdx, dEdxAlt, sumInvSqrtCharge, nAvgCharge, ihit, ihitMergeFirst, allowChangeClusters, refit, finalFit, nMissed, nMissedHard, uncorrectedY, retryAttempt);
+      const int8_t retValHit = FitHit(merger, tmpRows, iTrk, track, xx, yy, zz, clusterState, clAlpha, iWay, inFlyDirection, deltaZ, lastUpdateX, clusters, prop, inter, dEdx, dEdxAlt, sumInvSqrtCharge, nAvgCharge, ihit, ihitMergeFirst, allowChangeClusters, refit, finalFit, nMissed, nMissedHard, uncorrectedY, retryAttempt);
       if (retValHit == 0) {
         DodEdx(dEdx, dEdxAlt, merger, finalFit, ihit, ihitMergeFirst, wayDirection, clusters, clusterState, zz, dEdxSubThresholdRow GPUCA_DEBUG_STREAMER_CHECK(, iTrk));
         if (CAMath::Abs(mP[4]) * param.qptB5Scaler > 10 && --resetT0 <= 0 && CAMath::Abs(mP[2]) < 0.15f && CAMath::Square(mP[0] - prop.Model().Y()) + CAMath::Square(mP[1] - prop.Model().Z()) > 1) { // TODO: Could be investigated to reinit the linearization also when sinPhi drifts away from it (a reinit when QPt differs makes things worse, early in the way the QPt of the linearization is usually the better one)
@@ -311,14 +321,14 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
         interpolatedStart = interpolationIndex;
         N++;
         covYYUpd = mC[0];
-        if (param.rec.tpc.rebuildTrackInFit && !rebuilt) { // The high inclination row range is valid only if it lasts until the end of the way, reset it since this later hit was fitted
+        if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(param.rec.tpc, rebuildTrackInFit) && !rebuilt) { // The high inclination row range is valid only if it lasts until the end of the way, reset it since this later hit was fitted
           auto& highInclRow = ((clusters[0].row > clusters[maxN - 1].row) ^ (iWay & 1)) ? merger.TrackRebuildHelper()[iTrk].highInclRowLow : merger.TrackRebuildHelper()[iTrk].highInclRowHigh;
           if (highInclRow != 255) {
             highInclRow = 255;
           }
         }
       } else if (retValHit == 1) {
-        if (param.rec.tpc.rebuildTrackInFit && iWay == wayRebuildStart + 1 && param.rec.tpc.rebuildTrackMaxNonIntCov > 0 && !(param.rec.tpc.disableRebuildAttachment & 4)) {
+        if (searchSkippedHits) {
           InterpolateMissingRows(merger, tmpRows, interpolation, clusters, ihit + wayDirection, interpolationIndex + wayDirection, cluster.row, deltaZ, sumInvSqrtCharge, nAvgCharge, prop, iTrk, adjacentInRebuild && !(param.rec.tpc.disableMarkAdjacent & 1) ? adjacentLeg : 0);
         }
         fitBroken = true;
@@ -334,162 +344,43 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
       deltaZ = 0.f;
     }
 
+    const bool upwards = (clusters[0].row < clusters[maxN - 1].row) ^ (iWay & 1);
     if (param.rec.tpc.rebuildTrackInFit && !rebuilt && !(param.rec.tpc.disableRebuildAttachment & 16) && param.rec.tpc.rebuildTrackMaxNonIntCov > 0 && iWay >= wayRebuildStart && !(fitBroken && iWay == wayRebuildStart + 1) && CAMath::Abs(mP[2]) < maxSinForUpdate && lastUpdateRow != 255 && mNDF > (int32_t)param.rec.tpc.rebuildTrackNonIntMinNDF) {
-      const int32_t up = ((clusters[0].row < clusters[maxN - 1].row) ^ (iWay & 1)) ? 1 : -1;
-      int32_t sector = lastSector;
-      CADEBUG(if (merger.MergedTrackMC()) printf("Extrapolate Start Track %d - sector %2d row %3d %s - fake %d\n", iTrk, sector, (int32_t)lastPropagateRow, up == 1 ? "upwards" : "downwards", (int)merger.MergedTrackMC()[iTrk].isFake()));
-      uint8_t rowGapActive = 0, rowGapTotal = 0, missingRowsTotal = 0;
-      uint8_t lastGoodRow = lastPropagateRow, lastExtrapolateRow = lastPropagateRow, lastFoundRow = lastPropagateRow;
-      uint8_t consecGoodRows = ihitStart == ((iWay & 1) ? 0 : maxN - 1) ? param.rec.tpc.rebuildTrackExtrMinConsecGoodRows : 0, consecGoodRowsMissing = 0, segmentRows = 0; // Continue the track directly only if its last hit was accepted in the fit
-      float segmentStartChi2 = mChi2;
+      const int8_t up = upwards ? 1 : -1;
+      int8_t sector = lastSector;
+      CADEBUG(if (merger.MergedTrackMC()) printf("Extrapolate Start Track %d - sector %2d row %3d %s - fake %d\n", iTrk, sector, (int32_t)lastPropagateRow, upwards ? "upwards" : "downwards", (int)merger.MergedTrackMC()[iTrk].isFake()));
+      ExtrapolationState es;
+      es.lastGoodRow = es.lastExtrapolateRow = es.lastFoundRow = lastPropagateRow;
+      es.consecGoodRows = ihitStart == ((iWay & 1) ? 0 : maxN - 1) ? param.rec.tpc.rebuildTrackExtrMinConsecGoodRows : 0; // Continue the track directly only if its last hit was accepted in the fit
+      es.segmentRows = 0;
+      es.segmentStartChi2 = mChi2;
+      es.lastFoundX = es.lastFoundAlpha = 0.f;
+      es.revert = false;
       const float qPtStart = mP[4], alphaStart = prop.GetAlpha();
-      const GPUTPCGMTrackParam paramStart = *this; // To revert to if the extrapolation fails
-      float lastFoundX = 0.f, lastFoundAlpha = 0.f;
-      bool revert = false;
+      const GPUTPCGMTrackParam paramStart = *this;
       prop.SetTrack(this, prop.GetAlpha());
-      uint32_t iExtrapolatedRow = lastPropagateRow + up;
-      for (; iExtrapolatedRow < GPUTPCGeometry::NROWS && merger.RebuildRowInRange(iTrk, iExtrapolatedRow, tmpRows); iExtrapolatedRow += up) { // uint8_t implies > 0! // TODO: Try to reduce some variables to int8/uint8 to save registers
-        bool fail = false;
-        for (int32_t iAttempt = 0; iAttempt < 2; iAttempt++) {
-          float tmpX, tmpY, tmpZ;
-          if (prop.GetPropagatedYZ(GPUTPCGeometry::Row2X(iExtrapolatedRow), tmpY, tmpZ)) {
-            fail = revert = true;
-            break;
-          }
-          merger.GetConstantMem()->calibObjects.fastTransform->InverseTransformYZtoX(sector, iExtrapolatedRow, tmpY, tmpZ, tmpX);
-          if (prop.PropagateToXAlpha(tmpX, param.Alpha(sector), inFlyDirection)) {
-            fail = revert = true;
-            break;
-          }
-          if (CAMath::Abs(mP[2]) > maxSinForUpdate || CAMath::Abs(prop.GetSinPhi0()) >= maxSinForUpdate || mC[0] >= param.rec.tpc.rebuildTrackMaxNonIntCov || mC[2] >= param.rec.tpc.rebuildTrackMaxNonIntCov) { // No further clusters can be attached to the fit
-            fail = true;
-            break;
-          }
-          if (CAMath::Abs(mP[0]) > CAMath::Abs(mX) * CAMath::Tan(GPUTPCGeometry::kSectAngle() / 2.f) + 0.1f) {
-            if (iAttempt) {
-              fail = true;
-              break;
-            }
-            const int32_t sectorSide = sector >= (int8_t)(GPUTPCGeometry::NSECTORS / 2) ? (GPUTPCGeometry::NSECTORS / 2) : 0;
-            if (mP[0] > 0) {
-              if (++sector >= sectorSide + 18) {
-                sector -= 18;
-              }
-            } else {
-              if (--sector < sectorSide) {
-                sector += 18;
-              }
-            }
-            if (prop.RotateToAlpha(param.Alpha(sector))) { // GetPropagatedYZ / InverseTransformYZtoX of the next attempt need Y in the frame of the new sector
-              fail = revert = true;
-              break;
-            }
-          }
-        }
-        if (fail) {
-          break;
-        }
-        CADEBUG(printf("\tExtrapol. Sec %2d Row %3d Propaga Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f)   ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f\n", sector, iExtrapolatedRow, prop.GetAlpha(), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), sqrtf(mC[0]), sqrtf(mC[2]), sqrtf(mC[5]), sqrtf(mC[14]), mC[10]));
-        gputpcgmmergertypes::InterpolationErrorHit inter;
-        inter.markInvalid();
-        float uncorrectedY = FindBestInterpolatedHit(merger, tmpRows, inter, sector, iExtrapolatedRow, deltaZ, sumInvSqrtCharge, nAvgCharge, prop, iTrk, false, adjacentInRebuild && !(param.rec.tpc.disableMarkAdjacent & 4) ? adjacentLeg : 0, true);
-        auto& candidate = merger.ClusterCandidates(iTrk, iExtrapolatedRow, tmpRows)[0];
-        bool found = candidate.hasCluster();
-        if (found) {
-          lastExtrapolateRow = iExtrapolatedRow;
-#if defined(DEBUG_REBUILD_MC) && !defined(GPUCA_GPUCODE)
-          if (merger.MergedTrackMC() && merger.GetConstantMem()->ioPtrs.clustersNative->clustersMCTruth) {
-            int32_t labelCorrect = GPUTPCTrkLblSearch(merger.GetConstantMem()->ioPtrs.clustersNative->clustersMCTruth->getLabels(merger.CandidateClusterId(candidate, iExtrapolatedRow)), merger.MergedTrackMC()[iTrk]);
-            CADEBUG(printf("\t%21sLabel correct: %d\n", "", labelCorrect));
-          }
-#endif
-          float err2Y, err2Z, xx, yy, zz;
-          const ClusterNative& GPUrestrict() cl = merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear[merger.CandidateClusterId(candidate, iExtrapolatedRow)];
-          merger.GetConstantMem()->calibObjects.fastTransform->Transform(sector, iExtrapolatedRow, cl.getPad(), cl.getTime(), xx, yy, zz, mTOffset);
-          if (prop.PropagateToXAlpha(xx, prop.GetAlpha(), inFlyDirection)) {
-            merger.TrackRebuildHelperRow(iTrk, iExtrapolatedRow, tmpRows).setBest(GPUTPCGMMerger::trackRebuildHelperRow::bestRowRemoved);
-            revert = true;
-            break;
-          }
-          const float time = merger.GetConstantMem()->ioPtrs.clustersNative ? cl.getTime() : -1.f; // TODO: When is it possible that we do not have clusterNative?
-          const float invSqrtCharge = merger.GetConstantMem()->ioPtrs.clustersNative ? CAMath::InvSqrt(cl.qMax) : 0.f;
-          const float invCharge = merger.GetConstantMem()->ioPtrs.clustersNative ? (1.f / cl.qMax) : 0.f;
-          float invAvgCharge = (sumInvSqrtCharge += invSqrtCharge) / ++nAvgCharge;
-          invAvgCharge *= invAvgCharge;
-          const uint8_t clusterState = cl.getFlags();
-          prop.GetErr2(err2Y, err2Z, param, zz, iExtrapolatedRow, clusterState, sector, time, invAvgCharge, invCharge);
-          CADEBUG(printf("\t%21sResiduals %8.3f %8.3f   ---   Errors %8.3f %8.3f\n", "", yy - mP[0], zz - mP[1], CAMath::Sqrt(err2Y), CAMath::Sqrt(err2Z)));
-          if (consecGoodRows == 0) { // New segment
-            segmentStartChi2 = mChi2;
-            segmentRows = 0;
-          }
-          int32_t retValUpd = prop.Update(yy, zz, iExtrapolatedRow, param, clusterState, true, refit, err2Y, err2Z);
-          CADEBUG(printf("\tExtrapol. Sec %2d Row %3d Fit     Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f), DzDs %5.2f %16s    ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f   -   FErr %d\n", sector, iExtrapolatedRow, prop.GetAlpha(), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), mP[3], "", sqrtf(mC[0]), sqrtf(mC[2]), sqrtf(mC[5]), sqrtf(mC[14]), mC[10], retValUpd));
-          if (retValUpd == 0 && param.rec.tpc.rebuildTrackMaxQPtDrift > 0 && CAMath::Abs(mP[4] - qPtStart) > param.rec.tpc.rebuildTrackMaxQPtDrift * CAMath::Max(1.f, CAMath::Abs(qPtStart))) { // Track changed too much, probably following something else
-            merger.TrackRebuildHelperRow(iTrk, iExtrapolatedRow, tmpRows).setBest(GPUTPCGMMerger::trackRebuildHelperRow::bestRowRemoved);
-            revert = true; // The rejected cluster is already in the fit
-            break;
-          }
-          if (retValUpd != 0) {
-            merger.TrackRebuildHelperRow(iTrk, iExtrapolatedRow, tmpRows).setBest(GPUTPCGMMerger::trackRebuildHelperRow::bestRowRemoved);
-            if (retValUpd < GPUTPCGMPropagator::updateErrorClusterRejected) {
-              revert = true;
-              break;
-            }
-            found = false; // Cluster rejected by chi2, handle as missing row
-          } else {
-            segmentRows++;
-          }
-        }
-        if (found) {
-          lastFoundRow = iExtrapolatedRow;
-          lastFoundX = mX;
-          lastFoundAlpha = prop.GetAlpha();
-          if (++consecGoodRows >= param.rec.tpc.rebuildTrackExtrMinConsecGoodRows) {
-            if (param.rec.tpc.rebuildTrackExtrMaxAvgChi2 <= 0 || mChi2 - segmentStartChi2 <= param.rec.tpc.rebuildTrackExtrMaxAvgChi2 * segmentRows) {
-              lastGoodRow = iExtrapolatedRow; // TODO: Could optionally store the track state here, and revert to the good state in case we reject further clusters
-            }
-            consecGoodRowsMissing = 0;
-          }
-          rowGapActive = rowGapTotal = 0;
-        } else {
-          if (++missingRowsTotal > param.rec.tpc.rebuildTrackExtrMaxMissingRows) {
-            break;
-          }
-          if (++rowGapTotal > param.rec.tpc.trackFollowingMaxRowGap) {
-            consecGoodRows = consecGoodRowsMissing = 0;
-          }
-          uint32_t pad = CAMath::Float2UIntRn(GPUTPCGeometry::LinearY2Pad(sector, iExtrapolatedRow, uncorrectedY));
-          if (pad < GPUTPCGeometry::NPads(iExtrapolatedRow) && (!merger.GetConstantMem()->calibObjects.dEdxCalibContainer || !merger.GetConstantMem()->calibObjects.dEdxCalibContainer->isDead(sector, iExtrapolatedRow, pad))) {
-            if (rowGapActive++ >= param.rec.tpc.trackFollowingMaxRowGap) {
-              break;
-            }
-            if (consecGoodRowsMissing++ >= param.rec.tpc.rebuildTrackExtrConsecGoodRowsMaxGap) {
-              consecGoodRows = consecGoodRowsMissing = 0;
-            }
-          }
-        }
-      }
-      if (iExtrapolatedRow >= GPUTPCGeometry::NROWS && consecGoodRows >= param.rec.tpc.rebuildTrackExtrMinConsecGoodRowsEdge && (param.rec.tpc.rebuildTrackExtrMaxAvgChi2 <= 0 || mChi2 - segmentStartChi2 <= param.rec.tpc.rebuildTrackExtrMaxAvgChi2 * segmentRows)) { // Reached the inner / outer end of the TPC, a shorter last segment is sufficient
-        lastGoodRow = lastFoundRow;
-      }
-      if (lastGoodRow != lastExtrapolateRow) {
-        for (int32_t iRow = lastGoodRow + up; iRow != lastExtrapolateRow + up; iRow += up) {
-          merger.TrackRebuildHelperRow(iTrk, iRow, tmpRows).setBest(GPUTPCGMMerger::trackRebuildHelperRow::bestRowRemoved);
-        }
-      }
+      const uint8_t iExtrapolatedRow = ExtrapolateRows<false>(merger, tmpRows, prop, es, sector, lastPropagateRow, up, inFlyDirection, refit, sumInvSqrtCharge, nAvgCharge, deltaZ, iTrk, adjacentInRebuild && !(param.rec.tpc.disableMarkAdjacent & 4) ? adjacentLeg : 0, param.rec.tpc.rebuildTrackMaxNonIntCov, qPtStart);
+      const uint8_t lastGoodRow = es.lastGoodRow, lastFoundRow = es.lastFoundRow;
+      const float lastFoundX = es.lastFoundX, lastFoundAlpha = es.lastFoundAlpha;
+      const bool revert = es.revert;
       if (finalOutInFit && !(param.rec.tpc.disableMarkAdjacent & 8) && iExtrapolatedRow < GPUTPCGeometry::NROWS) { // Continue the looper following from where the extrapolation stopped
-        StoreLoopPropagation(merger, sector, iExtrapolatedRow, iTrk, up == 1, prop.GetAlpha());
+        StoreLoopPropagation(merger, sector, iExtrapolatedRow, iTrk, up == 1, inFlyDirection, prop.GetAlpha());
         CADEBUG(printf("\t\tSTORING %d extrapolated row %d sector %d out %d\n", iTrk, (int)iExtrapolatedRow, sector, up == 1));
       }
-      const int32_t rowsMoved = CAMath::Abs((int32_t)(iExtrapolatedRow < GPUTPCGeometry::NROWS ? iExtrapolatedRow : iExtrapolatedRow - up) - (int32_t)lastGoodRow);
-      if (revert || lastGoodRow == lastPropagateRow || lastFoundRow != lastGoodRow || (iWay == wayRebuildStart && sector != lastSector) || rowsMoved > param.rec.tpc.rebuildTrackExtrMaxRowsBack || (rowsMoved && prop.PropagateToXAlpha(lastFoundX, lastFoundAlpha, !inFlyDirection))) { // Failure, nothing accepted, rejected clusters in the fit, sector changed before the next way goes back, or too far from the last accepted cluster to go back to it
-        *this = paramStart;
+      const int16_t rowsMoved = CAMath::Abs((int32_t)(iExtrapolatedRow < GPUTPCGeometry::NROWS ? iExtrapolatedRow : (uint8_t)(iExtrapolatedRow - up)) - (int32_t)lastGoodRow); // 255 after row 0 with up = -1
+      if (revert || lastGoodRow == lastPropagateRow || lastFoundRow != lastGoodRow || (iWay == wayRebuildStart && sector != lastSector) || rowsMoved > param.rec.tpc.rebuildTrackExtrMaxRowsBack || (rowsMoved && prop.PropagateToXAlpha(lastFoundX, lastFoundAlpha, !inFlyDirection))) {
+        *this = paramStart; // Failure, nothing accepted, rejected clusters in the fit, sector changed before the next way goes back, or too far from the last accepted cluster to go back to it
         prop.SetTrack(this, alphaStart);
       }
-    } else if (finalOutInFit && !(param.rec.tpc.disableMarkAdjacent & 8) && lastUpdateRow != 255 && !retryAttempt) {
-      StoreLoopPropagation(merger, lastSector, lastUpdateRow, iTrk, lastUpdateRow > clusters[(iWay & 1) ? (maxN - 1) : 0].row, prop.GetAlpha());
-      CADEBUG(printf("\t\tSTORING %d lastUpdateRow %d row %d out %d\n", iTrk, (int)lastUpdateRow, (int)clusters[(iWay & 1) ? (maxN - 1) : 0].row, lastUpdateRow > clusters[(iWay & 1) ? (maxN - 1) : 0].row));
+    } else if (finalOutInFit && lastUpdateRow != 255 && !retryAttempt) {
+      int8_t loopStored = -1; // Not attempted: handle like no looper
+      if GPUCA_RTC_CONSTEXPR (!(GPUCA_GET_CONSTEXPR(param.rec.tpc, disableMarkAdjacent) & 8)) {
+        loopStored = StoreLoopPropagation(merger, lastSector, lastUpdateRow, iTrk, lastUpdateRow > clusters[(iWay & 1) ? (maxN - 1) : 0].row, inFlyDirection, prop.GetAlpha());
+        CADEBUG(printf("\t\tSTORING %d lastUpdateRow %d row %d out %d\n", iTrk, (int)lastUpdateRow, (int)clusters[(iWay & 1) ? (maxN - 1) : 0].row, lastUpdateRow > clusters[(iWay & 1) ? (maxN - 1) : 0].row));
+      }
+      if (loopStored == -1 && GPUTPCGMMerger::FollowExtrapolationEnabled(param) && !fitBroken && CAMath::Abs(mP[2]) < maxSinForUpdate && mNDF > (int32_t)param.rec.tpc.rebuildTrackNonIntMinNDF && (!GPUTPCGMMerger::FollowExtrapolationAfterRebuild(param) || (track.Leg() == 0 && CAMath::Abs(GetQPt() * param.qptB5Scaler) <= param.rec.tpc.rejectQPtB5))) {
+        StoreFollowExtrapolation(merger, lastSector, lastPropagateRow, iTrk, upwards, inFlyDirection, prop.GetAlpha()); // Follow the track beyond its end for adjacent clusters (same conditions as for the extrapolation), in the 5-way fit only to protect clusters, i.e. for good legs of tracks not rejected by rejectQPtB5
+      }
     }
 
     if (param.rec.tpc.rebuildTrackInFit && iWay == wayRebuildStart + 1) {
@@ -534,14 +425,14 @@ GPUd() bool GPUTPCGMTrackParam::Fit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPC
   return true;
 }
 
-GPUdi() void GPUTPCGMTrackParam::MarkAdjacentSearch(const GPUParam& GPUrestrict() param, int32_t iWay, gputpcgmmergertypes::InterpolationErrorHit& GPUrestrict() inter)
+GPUdi() void GPUTPCGMTrackParam::MarkAdjacentSearch(const GPUParam& GPUrestrict() param, const int8_t iWay, gputpcgmmergertypes::InterpolationErrorHit& GPUrestrict() inter)
 {
   if (param.rec.tpc.mergerInterpolateErrors && iWay == param.rec.tpc.nWays - 2) { // Hit not passed to InterpolateReject, search adjacent clusters in the last way
     inter.markAdjacentSearch();
   }
 }
 
-GPUdii() void GPUTPCGMTrackParam::FitAddRow(const int32_t iRow, const uint8_t sector, const int32_t iTrk, const GPUTPCGMMergedTrack& GPUrestrict() track, GPUTPCGMPropagator& GPUrestrict() prop, const bool inFlyDirection, GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* tmpRows, uint8_t* GPUrestrict() dEdxSubThresholdRow, const bool dodEdx, const bool doAttach, const uint8_t doInterpolate, gputpcgmmergertypes::InterpolationErrorHit& GPUrestrict() inter, const float deltaZ, const float sumInvSqrtCharge, const int32_t nAvgCharge)
+GPUdii() void GPUTPCGMTrackParam::FitAddRow(const int32_t iRow, const uint8_t sector, const int32_t iTrk, const GPUTPCGMMergedTrack& GPUrestrict() track, GPUTPCGMPropagator& GPUrestrict() prop, const bool inFlyDirection, GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* GPUrestrict() tmpRows, uint8_t* GPUrestrict() dEdxSubThresholdRow, const bool dodEdx, const bool doAttach, const uint8_t doInterpolate, gputpcgmmergertypes::InterpolationErrorHit& GPUrestrict() inter, const float deltaZ, const float sumInvSqrtCharge, const int16_t nAvgCharge)
 {
   if (CAMath::Abs(mP[2]) > constants::MAX_SIN_PHI || CAMath::Abs(mP[0]) > CAMath::Abs(mX) * CAMath::Tan(GPUTPCGeometry::kSectAngle() / 2.f)) {
     return;
@@ -551,7 +442,7 @@ GPUdii() void GPUTPCGMTrackParam::FitAddRow(const int32_t iRow, const uint8_t se
     if (dodEdx) {
       float yUncorrected, zUncorrected;
       merger.GetConstantMem()->calibObjects.fastTransform->InverseTransformYZtoNominalYZ(sector, iRow, mP[0], mP[1], yUncorrected, zUncorrected);
-      uint32_t pad = CAMath::Float2UIntRn(GPUTPCGeometry::LinearY2Pad(sector, iRow, yUncorrected));
+      const uint32_t pad = CAMath::Float2UIntRn(GPUTPCGeometry::LinearY2Pad(sector, iRow, yUncorrected));
       if (!(pad >= GPUTPCGeometry::NPads(iRow) || (merger.GetConstantMem()->calibObjects.dEdxCalibContainer && merger.GetConstantMem()->calibObjects.dEdxCalibContainer->isDead(sector, iRow, pad)))) {
         *dEdxSubThresholdRow = iRow;
       }
@@ -572,12 +463,12 @@ GPUdii() void GPUTPCGMTrackParam::FitAddRow(const int32_t iRow, const uint8_t se
   }
 }
 
-GPUdii() void GPUTPCGMTrackParam::HandleCrossCE(const GPUParam& GPUrestrict() param, const uint8_t sector, const uint8_t& lastSector)
+GPUdii() void GPUTPCGMTrackParam::HandleCrossCE(const GPUParam& GPUrestrict() param, const uint8_t sector, const uint8_t& GPUrestrict() lastSector)
 {
   const bool crossCE = lastSector != 255 && ((lastSector < 18) ^ (sector < 18));
   if (crossCE) {
-    if (param.rec.tpc.addErrorsCECrossing) {
-      if (param.rec.tpc.addErrorsCECrossing >= 2) {
+    if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(param.rec.tpc, addErrorsCECrossing)) {
+      if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(param.rec.tpc, addErrorsCECrossing) >= 2) {
         AddCovDiagErrorsWithCorrelations(param.rec.tpc.errorsCECrossing);
       } else {
         AddCovDiagErrors(param.rec.tpc.errorsCECrossing);
@@ -588,17 +479,17 @@ GPUdii() void GPUTPCGMTrackParam::HandleCrossCE(const GPUParam& GPUrestrict() pa
   }
 }
 
-GPUdii() int32_t GPUTPCGMTrackParam::FitHit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* tmpRows, const int32_t iTrk, const GPUTPCGMMergedTrack& GPUrestrict() track, const float xx, const float yy, const float zz, const uint8_t clusterState, const float clAlpha, const int32_t iWay, const bool inFlyDirection, float& GPUrestrict() deltaZ, float& GPUrestrict() lastUpdateX, GPUTPCGMMergedTrackHit* GPUrestrict() clusters, GPUTPCGMPropagator& GPUrestrict() prop, gputpcgmmergertypes::InterpolationErrorHit& GPUrestrict() inter, GPUdEdx& GPUrestrict() dEdx, GPUdEdx& GPUrestrict() dEdxAlt, float& GPUrestrict() sumInvSqrtCharge, int32_t& GPUrestrict() nAvgCharge, const int32_t ihit, const int32_t ihitMergeFirst, const bool allowChangeClusters, const bool refit, const bool finalFit, int32_t& GPUrestrict() nMissed, int32_t& GPUrestrict() nMissedHard, float uncorrectedY, bool retryAttempt)
+GPUdii() int32_t GPUTPCGMTrackParam::FitHit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* GPUrestrict() tmpRows, const int32_t iTrk, const GPUTPCGMMergedTrack& GPUrestrict() track, const float xx, const float yy, const float zz, const uint8_t clusterState, const float clAlpha, const int8_t iWay, const bool inFlyDirection, const float deltaZ, float& GPUrestrict() lastUpdateX, GPUTPCGMMergedTrackHit* GPUrestrict() clusters, GPUTPCGMPropagator& GPUrestrict() prop, gputpcgmmergertypes::InterpolationErrorHit& GPUrestrict() inter, GPUdEdx& GPUrestrict() dEdx, GPUdEdx& GPUrestrict() dEdxAlt, float& GPUrestrict() sumInvSqrtCharge, int16_t& GPUrestrict() nAvgCharge, const int32_t ihit, const int32_t ihitMergeFirst, const bool allowChangeClusters, const bool refit, const bool finalFit, int16_t& GPUrestrict() nMissed, int16_t& GPUrestrict() nMissedHard, const float uncorrectedY, const bool retryAttempt)
 {
   const GPUParam& GPUrestrict() param = merger.Param();
-  const int32_t nWays = param.rec.tpc.nWays;
-  const int32_t wayRebuildStart = param.rec.tpc.mergerInitial3wayFit ? 2 : 0;
-  const int32_t wayDirection = (iWay & 1) ? -1 : 1;
+  GPUCA_RTC_CONSTEXPR const int8_t nWays = GPUCA_GET_CONSTEXPR(param.rec.tpc, nWays);
+  GPUCA_RTC_CONSTEXPR const int8_t wayRebuildStart = GPUCA_GET_CONSTEXPR(param.rec.tpc, mergerInitial3wayFit) ? 2 : 0;
+  const int8_t wayDirection = (iWay & 1) ? -1 : 1;
   const bool finalOutInFit = iWay >= nWays - 2;
   const auto& cluster = clusters[ihit];
 
-  int32_t retValUpd = 0, retValInt = 0;
-  float threshold = 3.f + (lastUpdateX >= 0 ? (CAMath::Abs(mX - lastUpdateX) / 2) : 0.f);
+  int8_t retValUpd = 0, retValInt = 0;
+  const float threshold = 3.f + (lastUpdateX >= 0 ? (CAMath::Abs(mX - lastUpdateX) / 2) : 0.f);
   if (mNDF > (int32_t)param.rec.tpc.mergerNonInterpolateRejectMinNDF && (CAMath::Abs(yy - mP[0]) > threshold || CAMath::Abs(zz - mP[1]) > threshold)) {
     retValUpd = GPUTPCGMPropagator::updateErrorClusterRejectedDistance;
     MarkAdjacentSearch(param, iWay, inter);
@@ -607,9 +498,10 @@ GPUdii() int32_t GPUTPCGMTrackParam::FitHit(GPUTPCGMMerger& GPUrestrict() merger
     }
   } else {
     float err2Y, err2Z;
-    const float time = merger.GetConstantMem()->ioPtrs.clustersNative ? merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear[cluster.num].getTime() : -1.f;
-    const float invSqrtCharge = merger.GetConstantMem()->ioPtrs.clustersNative ? CAMath::InvSqrt(merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear[cluster.num].qMax) : 0.f;
-    const float invCharge = merger.GetConstantMem()->ioPtrs.clustersNative ? (1.f / merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear[cluster.num].qMax) : 0.f;
+    const ClusterNative& GPUrestrict() cl = merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear[cluster.num];
+    const float time = cl.getTime();
+    const float invSqrtCharge = CAMath::InvSqrt(cl.qMax);
+    const float invCharge = 1.f / cl.qMax;
     float invAvgCharge = (sumInvSqrtCharge += invSqrtCharge) / ++nAvgCharge;
     invAvgCharge *= invAvgCharge;
 
@@ -617,7 +509,7 @@ GPUdii() int32_t GPUTPCGMTrackParam::FitHit(GPUTPCGMMerger& GPUrestrict() merger
 
     bool rejectChi2 = !retryAttempt && (clusterState & GPUTPCGMMergedTrackHit::flagReject);
     if (!retryAttempt) {
-      if (finalFit && (param.rec.tpc.mergerInterpolateErrors || param.rec.tpc.rebuildTrackInFit)) {
+      if (finalFit && (param.rec.tpc.mergerInterpolateErrors != 0 || param.rec.tpc.rebuildTrackInFit != 0)) {
         if (param.rec.tpc.mergerInterpolateRejectAlsoOnCurrentPosition && GetNDF() > (int32_t)param.rec.tpc.mergerNonInterpolateRejectMinNDF) {
           rejectChi2 = true;
         }
@@ -629,13 +521,13 @@ GPUdii() int32_t GPUTPCGMTrackParam::FitHit(GPUTPCGMMerger& GPUrestrict() merger
         }
       } else if (param.rec.tpc.rebuildTrackInFit && iWay == wayRebuildStart + 1) {
         if (track.NClusters() <= param.rec.tpc.rebuildTrackFallbackMaxNCl && inter.isValid() && merger.RebuildRowInRange(iTrk, cluster.row, tmpRows)) { // Short track: keep the original cluster as candidate if the search found none, but it passes the interpolated chi2 cut
-          auto& candidate = merger.ClusterCandidates(iTrk, cluster.row, tmpRows)[0];
+          auto& GPUrestrict() candidate = merger.ClusterCandidates(iTrk, cluster.row, tmpRows)[0];
           if (!candidate.hasCluster() && !InterpolateReject(merger, prop, yy, zz, clusterState, &inter, err2Y, err2Z, deltaZ, cluster.sector, cluster.row, iTrk, 0)) {
             const float wY = mC[0] / (mC[0] + (float)inter.errorY), wZ = mC[2] / (mC[2] + (float)inter.errorZ); // Weight of the stored position in the interpolation
             candidate.set(merger.CandidateId(cluster.num, cluster.sector, cluster.row), cluster.sector, (CAMath::half_t)(CAMath::Square(yy - mP[0] - wY * ((float)inter.posY - mP[0])) + CAMath::Square(zz - mP[1] - wZ * ((float)inter.posZ + deltaZ - mP[1]))));
           }
         }
-      } else if (!param.rec.tpc.mergerInterpolateErrors && !param.rec.tpc.rebuildTrackInFit) {
+      } else if GPUCA_RTC_CONSTEXPR (!GPUCA_GET_CONSTEXPR(param.rec.tpc, mergerInterpolateErrors) && !GPUCA_GET_CONSTEXPR(param.rec.tpc, rebuildTrackInFit)) {
         rejectChi2 = allowChangeClusters;
       }
     }
@@ -651,7 +543,7 @@ GPUdii() int32_t GPUTPCGMTrackParam::FitHit(GPUTPCGMMerger& GPUrestrict() merger
   }
   // clang-format off
   CADEBUG(if (!CheckCov()) GPUError("INVALID COV AFTER UPDATE!!!"));
-  CADEBUG(printf("\t%21sFit     Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f), DzDs %5.2f %16s    ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f   -   FErr %d %d\n", "", prop.GetAlpha(), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), mP[3], "", sqrtf(mC[0]), sqrtf(mC[2]), sqrtf(mC[5]), sqrtf(mC[14]), mC[10], retValUpd, retValInt));
+  CADEBUG(printf("\t%21sFit     Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f), DzDs %5.2f %16s    ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f   -   FErr %d %d\n", "", prop.GetAlpha(), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), mP[3], "", sqrtf(CAMath::Max(0.f, mC[0])), sqrtf(CAMath::Max(0.f, mC[2])), sqrtf(CAMath::Max(0.f, mC[5])), sqrtf(CAMath::Max(0.f, mC[14])), mC[10], retValUpd, retValInt));
   // clang-format on
 
   ConstrainSinPhi();            // TODO: Limit using ConstrainSinPhi everywhere!
@@ -675,7 +567,7 @@ GPUdii() int32_t GPUTPCGMTrackParam::FitHit(GPUTPCGMMerger& GPUrestrict() merger
   }
 }
 
-GPUd() int32_t GPUTPCGMTrackParam::InterpolateReject(const GPUTPCGMMerger& GPUrestrict() merger, const GPUTPCGMPropagator& GPUrestrict() prop, float posY, float posZ, int16_t clusterState, gputpcgmmergertypes::InterpolationErrorHit* inter, float err2Y, float err2Z, float deltaZ, uint8_t sector, uint8_t row, int32_t iTrk, int8_t doAttach)
+GPUd() int32_t GPUTPCGMTrackParam::InterpolateReject(const GPUTPCGMMerger& GPUrestrict() merger, const GPUTPCGMPropagator& GPUrestrict() prop, const float posY, const float posZ, const int16_t clusterState, const gputpcgmmergertypes::InterpolationErrorHit* GPUrestrict() inter, const float err2Y, const float err2Z, const float deltaZ, const uint8_t sector, const uint8_t row, const int32_t iTrk, const int8_t doAttach)
 {
   const GPUParam& GPUrestrict() param = merger.Param();
   float chi2Y, chi2Z, ImP0, ImP1, ImC0, ImC2; // Interpolated position and errors
@@ -750,21 +642,192 @@ GPUd() int32_t GPUTPCGMTrackParam::InterpolateReject(const GPUTPCGMMerger& GPUre
   return 0;
 }
 
-GPUdii() float GPUTPCGMTrackParam::FindBestInterpolatedHit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* tmpRows, gputpcgmmergertypes::InterpolationErrorHit& GPUrestrict() inter, const uint8_t sector, const uint8_t row, const float deltaZ, const float sumInvSqrtCharge, const int nAvgCharge, const GPUTPCGMPropagator& GPUrestrict() prop, const int32_t iTrk, bool interOnly, int8_t doAttach, bool extrapolation)
+template <bool followOnly>
+GPUdi() uint8_t GPUTPCGMTrackParam::ExtrapolateRows(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* GPUrestrict() tmpRows, GPUTPCGMPropagator& GPUrestrict() prop, ExtrapolationState& GPUrestrict() s, int8_t& GPUrestrict() sector, const uint8_t startRow, const int8_t up, const bool inFlyDirection, const bool refit, float& GPUrestrict() sumInvSqrtCharge, int16_t& GPUrestrict() nAvgCharge, const float deltaZ, const int32_t iTrk, const int8_t doAttach, const float maxCov, const float qPtStart)
+{
+  const GPUParam& GPUrestrict() param = merger.Param();
+  GPUCA_RTC_CONSTEXPR const float maxSinForUpdate = GPUCA_GET_CONSTEXPR(param.rec.tpc, maxSinPhiForFitUpdate);
+  uint8_t &lastGoodRow = s.lastGoodRow, &lastExtrapolateRow = s.lastExtrapolateRow, &lastFoundRow = s.lastFoundRow, &consecGoodRows = s.consecGoodRows, &segmentRows = s.segmentRows;
+  float &segmentStartChi2 = s.segmentStartChi2, &lastFoundX = s.lastFoundX, &lastFoundAlpha = s.lastFoundAlpha;
+  bool& revert = s.revert;
+  uint8_t rowGapActive = 0, rowGapTotal = 0, missingRowsTotal = 0, consecGoodRowsMissing = 0;
+  uint8_t iExtrapolatedRow = startRow + up; // Wraps to 255 >= NROWS below row 0
+  for (; iExtrapolatedRow < GPUTPCGeometry::NROWS && (followOnly || merger.RebuildRowInRange(iTrk, iExtrapolatedRow, tmpRows)); iExtrapolatedRow += up) {
+    bool fail = false;
+    for (int8_t iAttempt = 0; iAttempt < 2; iAttempt++) {
+      float tmpX, tmpY, tmpZ;
+      if (prop.GetPropagatedYZ(GPUTPCGeometry::Row2X(iExtrapolatedRow), tmpY, tmpZ)) {
+        fail = revert = true;
+        break;
+      }
+      merger.GetConstantMem()->calibObjects.fastTransform->InverseTransformYZtoX(sector, iExtrapolatedRow, tmpY, tmpZ, tmpX);
+      if (prop.PropagateToXAlpha(tmpX, param.Alpha(sector), inFlyDirection)) {
+        fail = revert = true;
+        break;
+      }
+      if (CAMath::Abs(mP[2]) > maxSinForUpdate || CAMath::Abs(prop.GetSinPhi0()) >= maxSinForUpdate || mC[0] >= maxCov || mC[2] >= maxCov) { // No further clusters can be attached to the fit
+        fail = true;
+        break;
+      }
+      if (CAMath::Abs(mP[0]) > CAMath::Abs(mX) * CAMath::Tan(GPUTPCGeometry::kSectAngle() / 2.f) + 0.1f) {
+        if (iAttempt) {
+          fail = true;
+          break;
+        }
+        const int8_t sectorSide = sector >= (int8_t)(GPUTPCGeometry::NSECTORS / 2) ? (GPUTPCGeometry::NSECTORS / 2) : 0;
+        if (mP[0] > 0) {
+          if (++sector >= sectorSide + 18) {
+            sector -= 18;
+          }
+        } else {
+          if (--sector < sectorSide) {
+            sector += 18;
+          }
+        }
+        if (prop.RotateToAlpha(param.Alpha(sector))) { // GetPropagatedYZ / InverseTransformYZtoX of the next attempt need Y in the frame of the new sector
+          fail = revert = true;
+          break;
+        }
+      }
+    }
+    if (fail) {
+      break;
+    }
+    CADEBUG(printf("\tExtrapol. Sec %2d Row %3d Propaga Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f)   ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f\n", sector, iExtrapolatedRow, prop.GetAlpha(), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), sqrtf(CAMath::Max(0.f, mC[0])), sqrtf(CAMath::Max(0.f, mC[2])), sqrtf(CAMath::Max(0.f, mC[5])), sqrtf(CAMath::Max(0.f, mC[14])), mC[10]));
+    gputpcgmmergertypes::InterpolationErrorHit inter;
+    inter.markInvalid();
+    float uncorrectedY;
+    const auto candidate = [&]() {
+      if constexpr (followOnly) {
+        GPUTPCGMMerger::trackRebuildHelperCandidate followCandidate{}; // Value 0: empty
+        uncorrectedY = FindBestInterpolatedHit<true>(merger, tmpRows, inter, sector, iExtrapolatedRow, deltaZ, 0.f, 0, prop, iTrk, false, doAttach, true, &followCandidate);
+        return followCandidate;
+      } else {
+        uncorrectedY = FindBestInterpolatedHit(merger, tmpRows, inter, sector, iExtrapolatedRow, deltaZ, sumInvSqrtCharge, nAvgCharge, prop, iTrk, false, doAttach, true);
+        return *merger.ClusterCandidates(iTrk, iExtrapolatedRow, tmpRows);
+      }
+    }();
+    bool found = candidate.hasCluster();
+    if (found) {
+      lastExtrapolateRow = iExtrapolatedRow;
+#if defined(DEBUG_REBUILD_MC) && !defined(GPUCA_GPUCODE)
+      if (merger.MergedTrackMC() && merger.GetConstantMem()->ioPtrs.clustersNative->clustersMCTruth) {
+        const int32_t labelCorrect = GPUTPCTrkLblSearch(merger.GetConstantMem()->ioPtrs.clustersNative->clustersMCTruth->getLabels(merger.CandidateClusterId(candidate, iExtrapolatedRow)), merger.MergedTrackMC()[iTrk]);
+        CADEBUG(printf("\t%21sLabel correct: %d\n", "", labelCorrect));
+      }
+#endif
+      float err2Y, err2Z, xx, yy, zz;
+      const ClusterNative& GPUrestrict() cl = merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear[merger.CandidateClusterId(candidate, iExtrapolatedRow)];
+      merger.GetConstantMem()->calibObjects.fastTransform->Transform(sector, iExtrapolatedRow, cl.getPad(), cl.getTime(), xx, yy, zz, mTOffset);
+      if (prop.PropagateToXAlpha(xx, prop.GetAlpha(), inFlyDirection)) {
+        if constexpr (!followOnly) {
+          merger.TrackRebuildHelperRow(iTrk, iExtrapolatedRow, tmpRows).setBest(GPUTPCGMMerger::trackRebuildHelperRow::bestRowRemoved);
+        }
+        revert = true;
+        break;
+      }
+      const float time = cl.getTime();
+      const float invSqrtCharge = CAMath::InvSqrt(cl.qMax);
+      const float invCharge = 1.f / cl.qMax;
+      float invAvgCharge = 0.f;
+      if constexpr (!followOnly) {
+        invAvgCharge = (sumInvSqrtCharge += invSqrtCharge) / ++nAvgCharge;
+        invAvgCharge *= invAvgCharge;
+      }
+      const uint8_t clusterState = cl.getFlags();
+      prop.GetErr2(err2Y, err2Z, param, zz, iExtrapolatedRow, clusterState, sector, time, invAvgCharge, invCharge);
+      CADEBUG(printf("\t%21sResiduals %8.3f %8.3f   ---   Errors %8.3f %8.3f\n", "", yy - mP[0], zz - mP[1], CAMath::Sqrt(err2Y), CAMath::Sqrt(err2Z)));
+      if (consecGoodRows == 0) { // New segment
+        segmentStartChi2 = mChi2;
+        segmentRows = 0;
+      }
+      const int8_t retValUpd = prop.Update(yy, zz, iExtrapolatedRow, param, clusterState, true, refit, err2Y, err2Z);
+      CADEBUG(printf("\tExtrapol. Sec %2d Row %3d Fit     Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f (%7.2f), SP %5.2f (%5.2f), DzDs %5.2f %16s    ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f   -   YPt %8.3f   -   FErr %d\n", sector, iExtrapolatedRow, prop.GetAlpha(), mX, mP[0], mP[1], mP[4], prop.GetQPt0(), mP[2], prop.GetSinPhi0(), mP[3], "", sqrtf(CAMath::Max(0.f, mC[0])), sqrtf(CAMath::Max(0.f, mC[2])), sqrtf(CAMath::Max(0.f, mC[5])), sqrtf(CAMath::Max(0.f, mC[14])), mC[10], retValUpd));
+      if (retValUpd == 0 && param.rec.tpc.rebuildTrackMaxQPtDrift > 0 && CAMath::Abs(mP[4] - qPtStart) > param.rec.tpc.rebuildTrackMaxQPtDrift * CAMath::Max(1.f, CAMath::Abs(qPtStart))) { // Track changed too much, probably following something else
+        if constexpr (!followOnly) {
+          merger.TrackRebuildHelperRow(iTrk, iExtrapolatedRow, tmpRows).setBest(GPUTPCGMMerger::trackRebuildHelperRow::bestRowRemoved);
+        }
+        revert = true; // The rejected cluster is already in the fit
+        break;
+      }
+      if (retValUpd != 0) {
+        if constexpr (!followOnly) {
+          merger.TrackRebuildHelperRow(iTrk, iExtrapolatedRow, tmpRows).setBest(GPUTPCGMMerger::trackRebuildHelperRow::bestRowRemoved);
+        }
+        if (retValUpd < GPUTPCGMPropagator::updateErrorClusterRejected) {
+          revert = true;
+          break;
+        }
+        found = false; // Cluster rejected by chi2, handle as missing row
+      } else {
+        segmentRows++;
+      }
+    }
+    if (found) {
+      lastFoundRow = iExtrapolatedRow;
+      lastFoundX = mX;
+      lastFoundAlpha = prop.GetAlpha();
+      if (++consecGoodRows >= param.rec.tpc.rebuildTrackExtrMinConsecGoodRows) {
+        if (param.rec.tpc.rebuildTrackExtrMaxAvgChi2 <= 0 || mChi2 - segmentStartChi2 <= param.rec.tpc.rebuildTrackExtrMaxAvgChi2 * segmentRows) {
+          lastGoodRow = iExtrapolatedRow; // TODO: Could optionally store the track state here, and revert to the good state in case we reject further clusters
+        }
+        consecGoodRowsMissing = 0;
+      }
+      rowGapActive = rowGapTotal = 0;
+    } else {
+      if (++missingRowsTotal > param.rec.tpc.rebuildTrackExtrMaxMissingRows) {
+        break;
+      }
+      if (++rowGapTotal > param.rec.tpc.trackFollowingMaxRowGap) {
+        consecGoodRows = consecGoodRowsMissing = 0;
+      }
+      const uint32_t pad = CAMath::Float2UIntRn(GPUTPCGeometry::LinearY2Pad(sector, iExtrapolatedRow, uncorrectedY));
+      if (pad < GPUTPCGeometry::NPads(iExtrapolatedRow) && (!merger.GetConstantMem()->calibObjects.dEdxCalibContainer || !merger.GetConstantMem()->calibObjects.dEdxCalibContainer->isDead(sector, iExtrapolatedRow, pad))) {
+        if (rowGapActive++ >= param.rec.tpc.trackFollowingMaxRowGap) {
+          break;
+        }
+        if (consecGoodRowsMissing++ >= param.rec.tpc.rebuildTrackExtrConsecGoodRowsMaxGap) {
+          consecGoodRows = consecGoodRowsMissing = 0;
+        }
+      }
+    }
+  }
+  if (iExtrapolatedRow >= GPUTPCGeometry::NROWS && consecGoodRows >= param.rec.tpc.rebuildTrackExtrMinConsecGoodRowsEdge && (param.rec.tpc.rebuildTrackExtrMaxAvgChi2 <= 0 || mChi2 - segmentStartChi2 <= param.rec.tpc.rebuildTrackExtrMaxAvgChi2 * segmentRows)) { // Reached the inner / outer end of the TPC, a shorter last segment is sufficient
+    lastGoodRow = lastFoundRow;
+  }
+  if constexpr (!followOnly) {
+    if (lastGoodRow != lastExtrapolateRow) {
+      for (int32_t iRow = lastGoodRow + up; iRow != lastExtrapolateRow + up; iRow += up) {
+        merger.TrackRebuildHelperRow(iTrk, iRow, tmpRows).setBest(GPUTPCGMMerger::trackRebuildHelperRow::bestRowRemoved);
+      }
+    }
+  }
+  return iExtrapolatedRow;
+}
+
+template <bool follow, class... C>
+GPUdii() float GPUTPCGMTrackParam::FindBestInterpolatedHit(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* GPUrestrict() tmpRows, const gputpcgmmergertypes::InterpolationErrorHit& GPUrestrict() inter, const uint8_t sector, const uint8_t row, const float deltaZ, const float sumInvSqrtCharge, const int16_t nAvgCharge, const GPUTPCGMPropagator& GPUrestrict() prop, const int32_t iTrk, const bool interOnly, const int8_t doAttach, const bool extrapolation, C*... followCandidate)
 {
   const GPUParam& GPUrestrict() param = merger.Param();
   const GPUTPCTracker& GPUrestrict() tracker = *(merger.GetConstantMem()->tpcTrackers + sector);
   const GPUTPCRow& GPUrestrict() rowData = tracker.Row(row);
-  GPUglobalref() const cahit2* hits = tracker.HitData(rowData);
-  GPUglobalref() const calink* firsthit = tracker.FirstHitInBin(rowData);
+  GPUglobalref() const cahit2* GPUrestrict() hits = tracker.HitData(rowData);
+  GPUglobalref() const calink* GPUrestrict() firsthit = tracker.FirstHitInBin(rowData);
   float uncorrectedY = -1e6f, uncorrectedZ;
-  const float maxNonIntCov = param.rec.tpc.rebuildTrackMaxNonIntCov;
+  const float maxNonIntCov = follow ? param.rec.tpc.followExtrapolationMaxCov : param.rec.tpc.rebuildTrackMaxNonIntCov;
   bool useInter = inter.isValid();
   if (useInter && interOnly) { // One-sided from the other direction, same limit as for the current track position
     useInter = (float)inter.errorY < maxNonIntCov && (float)inter.errorZ < maxNonIntCov;
   }
   const bool useCurrent = !interOnly && maxNonIntCov > 0 && mC[0] < maxNonIntCov && mC[2] < maxNonIntCov && mNDF > (int32_t)param.rec.tpc.rebuildTrackNonIntMinNDF;
-  if ((useInter || useCurrent) && merger.RebuildRowInRange(iTrk, row, tmpRows)) { // No candidates for rows outside of the row range of the track
+  if ((useInter || useCurrent) && (follow || merger.RebuildRowInRange(iTrk, row, tmpRows))) { // No candidates for rows outside of the row range of the track
+    GPUTPCGMMerger::trackRebuildHelperCandidate* GPUrestrict() candidates;
+    if constexpr (follow) {
+      candidates = [](auto* c, auto*...) { return c; }(followCandidate...);
+    } else {
+      candidates = merger.ClusterCandidates(iTrk, row, tmpRows);
+    }
+    const int8_t nMaxCandidates = follow ? 1 : param.rec.tpc.rebuildTrackInFitClusterCandidates;
     const float zOffset = param.par.continuousTracking ? merger.GetConstantMem()->calibObjects.fastTransform->convVertexTimeToZOffset(sector, mTOffset, param.continuousMaxTimeBin) : 0;
     const float y0 = rowData.Grid().YMin();
     const float stepY = rowData.HstepY();
@@ -812,8 +875,8 @@ GPUdii() float GPUTPCGMTrackParam::FindBestInterpolatedHit(GPUTPCGMMerger& GPUre
       sinPhiMoved = CAMath::Clamp(sinPhiMoved, -constants::MAX_SIN_PHI, constants::MAX_SIN_PHI);
     }
 
-    int32_t nCandidates = 0;
-    while (nCandidates < param.rec.tpc.rebuildTrackInFitClusterCandidates && merger.ClusterCandidates(iTrk, row, tmpRows)[nCandidates].hasCluster()) {
+    int8_t nCandidates = 0;
+    while (nCandidates < nMaxCandidates && candidates[nCandidates].hasCluster()) {
       nCandidates++;
     }
     if (CAMath::Abs(uncorrectedY) <= rowData.getTPCMaxY()) {
@@ -833,7 +896,7 @@ GPUdii() float GPUTPCGMTrackParam::FindBestInterpolatedHit(GPUTPCGMMerger& GPUre
       const float errFactor = extrapolation ? param.rec.tpc.rebuildTrackErrFactorExtrapolation : ((interOnly || !useInter) ? param.rec.tpc.rebuildTrackErrFactorOneSided : 1.f); // Downweight candidates not found by two-sided interpolation
       const int32_t nBinsY = rowData.Grid().Ny();
       const int32_t idOffset = tracker.Data().ClusterIdOffset();
-      const int32_t* ids = &(tracker.Data().ClusterDataIndex()[rowData.HitNumberOffset()]);
+      const int32_t* GPUrestrict() ids = &(tracker.Data().ClusterDataIndex()[rowData.HitNumberOffset()]);
       for (int32_t k = 0; k <= nz; k++) {
         const int32_t mybin = bin + k * nBinsY;
         const uint32_t hitFst = firsthit[mybin];
@@ -852,8 +915,11 @@ GPUdii() float GPUTPCGMTrackParam::FindBestInterpolatedHit(GPUTPCGMMerger& GPUre
             const float time = cl.getTime();
             const float invSqrtCharge = CAMath::InvSqrt(cl.qMax);
             const float invCharge = 1.f / cl.qMax;
-            float invAvgCharge = (sumInvSqrtCharge + invSqrtCharge) / (nAvgCharge + 1);
-            invAvgCharge *= invAvgCharge;
+            float invAvgCharge = 0.f;
+            if constexpr (!follow) {
+              invAvgCharge = (sumInvSqrtCharge + invSqrtCharge) / (nAvgCharge + 1);
+              invAvgCharge *= invAvgCharge;
+            }
 
             if (interOnly) {
               GPUTPCGMPropagator::GetErr2(err2YA, err2ZA, param, sinPhiMoved, mP[3], zMoved, xMoved, yMoved, row, clflags, sector, time, invAvgCharge, invCharge, false);
@@ -864,31 +930,34 @@ GPUdii() float GPUTPCGMTrackParam::FindBestInterpolatedHit(GPUTPCGMMerger& GPUre
             const float Jw2 = 1.f / (ImC2 + err2ZA);
             const float chi2Y = Jw0 * dy * dy;
             const float chi2Z = Jw2 * dz * dz;
-            bool ok = !prop.RejectCluster(chi2Y * param.rec.tpc.clusterRejectChi2TolleranceY, chi2Z * param.rec.tpc.clusterRejectChi2TolleranceZ, clflags);
+            const float chi2Factor = follow && GPUTPCGMMerger::FollowExtrapolationAfterRebuild(param) ? param.rec.tpc.followExtrapolationChi2Factor : 1.f;
+            const bool ok = !prop.RejectCluster(chi2Y * param.rec.tpc.clusterRejectChi2TolleranceY * chi2Factor, chi2Z * param.rec.tpc.clusterRejectChi2TolleranceZ * chi2Factor, clflags);
             const float err = (param.rec.tpc.rebuildTrackCandidateErrChi2 ? (chi2Y + chi2Z) : (dy * dy + dz * dz)) * errFactor;
             if (ok) {
-              int32_t insert = nCandidates;
-              for (int32_t c = 0; c < nCandidates; c++) {
-                if (err < (float)merger.ClusterCandidates(iTrk, row, tmpRows)[c].error) {
+              int8_t insert = nCandidates;
+              for (int8_t c = 0; c < nCandidates; c++) {
+                if (err < (float)candidates[c].error) {
                   insert = c;
                   break;
                 }
               }
-              if (insert < param.rec.tpc.rebuildTrackInFitClusterCandidates) {
-                for (int32_t c = CAMath::Min(nCandidates, param.rec.tpc.rebuildTrackInFitClusterCandidates - 1); c > insert; c--) {
-                  merger.ClusterCandidates(iTrk, row, tmpRows)[c] = merger.ClusterCandidates(iTrk, row, tmpRows)[c - 1];
-                } // TODO: Downweight non-interpolated candidates
-                merger.ClusterCandidates(iTrk, row, tmpRows)[insert].set(merger.CandidateId(idOffset + ids[ih], sector, row), sector, (CAMath::half_t)err);
-                nCandidates += (nCandidates < param.rec.tpc.rebuildTrackInFitClusterCandidates);
+              if (insert < nMaxCandidates) {
+                if constexpr (!follow) { // Only one candidate in follow mode, nothing to shift
+                  for (int8_t c = CAMath::Min<int8_t>(nCandidates, nMaxCandidates - 1); c > insert; c--) {
+                    candidates[c] = candidates[c - 1];
+                  }
+                }
+                candidates[insert].set(merger.CandidateId(idOffset + ids[ih], sector, row), sector, (CAMath::half_t)err);
+                nCandidates += (nCandidates < nMaxCandidates);
               }
             }
           }
         }
       }
-      CADEBUG(const auto* dbgCand = merger.ClusterCandidates(iTrk, row, tmpRows); for (int dbgi = 0; dbgi < nCandidates; dbgi++) { if (dbgCand[dbgi].hasCluster()) printf("\t\t\tiTrk %d Row %d Candidate %d hit %d err %f\n", iTrk, (int)row, dbgi, merger.CandidateClusterId(dbgCand[dbgi], row), dbgCand[dbgi].error); else break; });
+      CADEBUG(const auto* dbgCand = candidates; for (int dbgi = 0; dbgi < nCandidates; dbgi++) { if (dbgCand[dbgi].hasCluster()) printf("\t\t\tiTrk %d Row %d Candidate %d hit %d err %f\n", iTrk, (int)row, dbgi, merger.CandidateClusterId(dbgCand[dbgi], row), (float)dbgCand[dbgi].error); else break; });
     }
-    if (nCandidates == 0 && !interOnly) { // TODO: remove the interOnly here when rebuilding is fully working
-      merger.ClusterCandidates(iTrk, row, tmpRows)[0].setNoCandidate();
+    if (nCandidates == 0 && !interOnly) {
+      candidates[0].setNoCandidate();
     }
   } else if (doAttach && (!interOnly || inter.isValid())) {
     const float y = interOnly ? (float)inter.posY : mP[0], z = interOnly ? (float)inter.posZ + deltaZ : mP[1];
@@ -902,13 +971,13 @@ GPUdii() float GPUTPCGMTrackParam::FindBestInterpolatedHit(GPUTPCGMMerger& GPUre
   return uncorrectedY;
 }
 
-GPUdni() void GPUTPCGMTrackParam::InterpolateMissingRows(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* tmpRows, gputpcgmmergertypes::InterpolationErrors& GPUrestrict() interpolation, GPUTPCGMMergedTrackHit* GPUrestrict() clusters, int32_t ihit, int32_t interpolationIndex, int32_t lastRow, const float deltaZ, const float sumInvSqrtCharge, const int32_t nAvgCharge, const GPUTPCGMPropagator& GPUrestrict() prop, const int32_t iTrk, const int8_t doAttach)
+GPUdni() void GPUTPCGMTrackParam::InterpolateMissingRows(GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMMergerRebuildTmp* GPUrestrict() tmpRows, const gputpcgmmergertypes::InterpolationErrors& GPUrestrict() interpolation, const GPUTPCGMMergedTrackHit* GPUrestrict() clusters, int32_t ihit, int32_t interpolationIndex, int32_t lastRow, const float deltaZ, const float sumInvSqrtCharge, const int16_t nAvgCharge, const GPUTPCGMPropagator& GPUrestrict() prop, const int32_t iTrk, const int8_t doAttach)
 {
   for (; ihit >= 0; ihit--, interpolationIndex--) {
     while (ihit > 0 && clusters[ihit].row == clusters[ihit - 1].row && clusters[ihit].sector == clusters[ihit - 1].sector) {
       ihit--;
     }
-    const auto& cluster = clusters[ihit];
+    const auto& GPUrestrict() cluster = clusters[ihit];
     if (CAMath::Abs(cluster.row - lastRow) > 1) {
       interpolationIndex -= CAMath::Abs(cluster.row - lastRow) - 1;
     }
@@ -916,24 +985,24 @@ GPUdni() void GPUTPCGMTrackParam::InterpolateMissingRows(GPUTPCGMMerger& GPUrest
     if (interpolationIndex < 0) { // TODO: Is this check needed?
       return;
     }
-    auto inter = interpolation.hit[interpolationIndex];
+    const auto inter = interpolation.hit[interpolationIndex];
     FindBestInterpolatedHit(merger, tmpRows, inter, cluster.sector, cluster.row, deltaZ, sumInvSqrtCharge, nAvgCharge, prop, iTrk, true, doAttach);
   }
 }
 
-GPUd() void GPUTPCGMTrackParam::DodEdx(GPUdEdx& GPUrestrict() dEdx, GPUdEdx& GPUrestrict() dEdxAlt, GPUTPCGMMerger& GPUrestrict() merger, bool finalFit, int ihit, int ihitMergeFirst, int wayDirection, const GPUTPCGMMergedTrackHit* GPUrestrict() clusters, uint8_t clusterState, float zz, uint8_t dEdxSubThresholdRow GPUCA_DEBUG_STREAMER_CHECK(, int32_t iTrk))
+GPUd() void GPUTPCGMTrackParam::DodEdx(GPUdEdx& GPUrestrict() dEdx, GPUdEdx& GPUrestrict() dEdxAlt, GPUTPCGMMerger& GPUrestrict() merger, const bool finalFit, const int ihit, const int ihitMergeFirst, const int wayDirection, const GPUTPCGMMergedTrackHit* GPUrestrict() clusters, const uint8_t clusterState, const float zz, const uint8_t dEdxSubThresholdRow GPUCA_DEBUG_STREAMER_CHECK(, const int32_t iTrk))
 {
   const GPUParam& GPUrestrict() param = merger.Param();
   if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(param.par, dodEdx)) {
     const GPUCalibObjectsConst& GPUrestrict() calib = merger.GetConstantMem()->calibObjects;
     const ClusterNative* GPUrestrict() clustersArray = merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear;
     if (param.dodEdxEnabled && finalFit) { // TODO: Costimize flag to remove, and option to remove double-clusters
-      bool acc = (clusterState & param.rec.tpc.dEdxClusterRejectionFlagMask) == 0, accAlt = (clusterState & param.rec.tpc.dEdxClusterRejectionFlagMaskAlt) == 0;
+      const bool acc = (clusterState & param.rec.tpc.dEdxClusterRejectionFlagMask) == 0, accAlt = (clusterState & param.rec.tpc.dEdxClusterRejectionFlagMaskAlt) == 0;
       if (acc || accAlt) {
         float qtot = 0, qmax = 0, pad = 0, relTime = 0;
         const int32_t clusterCount = CAMath::Abs(ihit - ihitMergeFirst) + 1;
         for (int32_t iTmp = ihitMergeFirst; iTmp != ihit + wayDirection; iTmp += wayDirection) {
-          const ClusterNative& cl = clustersArray[clusters[iTmp].num];
+          const ClusterNative& GPUrestrict() cl = clustersArray[clusters[iTmp].num];
           qtot += cl.getQtot();
           qmax = CAMath::Max<float>(qmax, cl.qMax);
           pad += cl.getPad();
@@ -943,7 +1012,7 @@ GPUd() void GPUTPCGMTrackParam::DodEdx(GPUdEdx& GPUrestrict() dEdx, GPUdEdx& GPU
         pad /= clusterCount;
         relTime /= clusterCount;
         relTime = relTime - CAMath::Round(relTime);
-        const auto& cluster = clusters[ihit];
+        const auto& GPUrestrict() cluster = clusters[ihit];
         if (acc) {
           if (dEdxSubThresholdRow != 255) { // Must be called before fillCluster, which flushes pending sub-threshold rows with the min charge of their ROC when the ROC changes
             dEdx.fillSubThreshold(dEdxSubThresholdRow);
@@ -965,11 +1034,11 @@ GPUd() void GPUTPCGMTrackParam::DodEdx(GPUdEdx& GPUrestrict() dEdx, GPUdEdx& GPU
 
 GPUdni() void GPUTPCGMTrackParam::MoveToReference(GPUTPCGMPropagator& GPUrestrict() prop, const GPUParam& GPUrestrict() param, float& GPUrestrict() Alpha)
 {
-  if (param.rec.tpc.trackReferenceX <= 500) {
-    GPUTPCGMTrackParam save = *this;
-    float saveAlpha = Alpha;
-    for (int32_t attempt = 0; attempt < 3; attempt++) {
-      float dAngle = CAMath::Round(CAMath::ATan2(mP[0], mX) / CAMath::Deg2Rad() / 20.f) * GPUTPCGeometry::kSectAngle();
+  if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(param.rec.tpc, trackReferenceX) <= 500) {
+    const GPUTPCGMTrackParam save = *this;
+    const float saveAlpha = Alpha;
+    for (int8_t attempt = 0; attempt < 3; attempt++) {
+      const float dAngle = CAMath::Round(CAMath::ATan2(mP[0], mX) / CAMath::Deg2Rad() / 20.f) * GPUTPCGeometry::kSectAngle();
       Alpha += dAngle;
       if (prop.PropagateToXAlpha(param.rec.tpc.trackReferenceX, Alpha, 0)) {
         break;
@@ -983,14 +1052,14 @@ GPUdni() void GPUTPCGMTrackParam::MoveToReference(GPUTPCGMPropagator& GPUrestric
     Alpha = saveAlpha;
   }
   if (CAMath::Abs(mP[0]) > mX * CAMath::Tan(GPUTPCGeometry::kSectAngle() / 2.f)) {
-    float dAngle = CAMath::Round(CAMath::ATan2(mP[0], mX) / CAMath::Deg2Rad() / 20.f) * GPUTPCGeometry::kSectAngle();
+    const float dAngle = CAMath::Round(CAMath::ATan2(mP[0], mX) / CAMath::Deg2Rad() / 20.f) * GPUTPCGeometry::kSectAngle();
     Rotate(dAngle);
     ConstrainSinPhi();
     Alpha += dAngle;
   }
 }
 
-GPUd() void GPUTPCGMTrackParam::MirrorTo(GPUTPCGMPropagator& GPUrestrict() prop, float toY, float toZ, bool inFlyDirection, const GPUParam& GPUrestrict() param, uint8_t row, uint8_t clusterState, bool mirrorParameters, int8_t sector)
+GPUd() void GPUTPCGMTrackParam::MirrorTo(GPUTPCGMPropagator& GPUrestrict() prop, const float toY, const float toZ, const bool inFlyDirection, const GPUParam& GPUrestrict() param, const uint8_t row, const uint8_t clusterState, const bool mirrorParameters, const int8_t sector)
 {
   if (mirrorParameters) {
     prop.Mirror(inFlyDirection);
@@ -1017,7 +1086,7 @@ GPUd() void GPUTPCGMTrackParam::MirrorTo(GPUTPCGMPropagator& GPUrestrict() prop,
   mChi2 = 0;
 }
 
-GPUd() int32_t GPUTPCGMTrackParam::MergeDoubleRowClusters(int32_t& ihit, int32_t wayDirection, GPUTPCGMMergedTrackHit* GPUrestrict() clusters, const GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMPropagator& GPUrestrict() prop, float& GPUrestrict() xx, float& GPUrestrict() yy, float& GPUrestrict() zz, int32_t maxN, float clAlpha, uint8_t& GPUrestrict() clusterState, const bool markReject)
+GPUd() int32_t GPUTPCGMTrackParam::MergeDoubleRowClusters(int32_t& GPUrestrict() ihit, const int32_t wayDirection, GPUTPCGMMergedTrackHit* GPUrestrict() clusters, const GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMPropagator& GPUrestrict() prop, float& GPUrestrict() xx, float& GPUrestrict() yy, float& GPUrestrict() zz, const int32_t maxN, const float clAlpha, uint8_t& GPUrestrict() clusterState, const bool markReject)
 {
   const int32_t ihitFirst = ihit;
   {
@@ -1038,9 +1107,9 @@ GPUd() int32_t GPUTPCGMTrackParam::MergeDoubleRowClusters(int32_t& ihit, int32_t
     const float kFactor = merger.GetConstantMem()->tpcTrackers[0].GetChiSeedFactor() * 4.f;
     maxDistY2 = (maxDistY2 + mC[0]) * kFactor;
     maxDistZ2 = (maxDistZ2 + mC[2]) * kFactor;
-    auto chkFunction = [clusters, markReject, maxDistY2, maxDistZ2, projY, projZ, noReject CADEBUG3(, this)](int32_t ih, float y, float z) {
-      float dy = y - projY;
-      float dz = z - projZ;
+    const auto chkFunction = [clusters, markReject, maxDistY2, maxDistZ2, projY, projZ, noReject CADEBUG3(, this)](const int32_t ih, const float y, const float z) {
+      const float dy = y - projY;
+      const float dz = z - projZ;
       if (!noReject && (dy * dy > maxDistY2 || dz * dz > maxDistZ2)) {
         CADEBUG(printf("\t\t\tRejecting double-row cluster: dy %f, dz %f, chiY %f, chiZ %f (Y: trk %f prj %f cl %f - Z: trk %f prj %f cl %f)\n", dy, dz, sqrtf(maxDistY2), sqrtf(maxDistZ2), mP[0], projY, y, mP[1], projZ, z));
         if (markReject) {
@@ -1089,9 +1158,9 @@ GPUd() int32_t GPUTPCGMTrackParam::MergeDoubleRowClusters(int32_t& ihit, int32_t
     yy /= count;
     zz /= count;
   }
-  if (merger.Param().rec.tpc.rejectIFCLowRadiusCluster) {
+  if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(merger.Param().rec.tpc, rejectIFCLowRadiusCluster)) {
     const float r2 = xx * xx + yy * yy;
-    const float rmax2 = CAMath::Square(83.5f + merger.Param().rec.tpc.sysClusErrorMinDist);
+    GPUCA_RTC_CONSTEXPR const float rmax2 = CAMath::Square(83.5f + GPUCA_GET_CONSTEXPR(merger.Param().rec.tpc, sysClusErrorMinDist));
     if (r2 < rmax2) {
       if (markReject) {
         MarkClusters(clusters, ihitFirst, ihit, wayDirection, GPUTPCGMMergedTrackHit::flagRejectErr);
@@ -1102,7 +1171,7 @@ GPUd() int32_t GPUTPCGMTrackParam::MergeDoubleRowClusters(int32_t& ihit, int32_t
   return 0;
 }
 
-GPUd() float GPUTPCGMTrackParam::FindAdjacentClusters(const GPUTPCGMMerger& GPUrestrict() merger, int32_t sector, int32_t iRow, int32_t iTrack, bool goodLeg, GPUTPCGMPropagator& prop)
+GPUd() float GPUTPCGMTrackParam::FindAdjacentClusters(const GPUTPCGMMerger& GPUrestrict() merger, const int32_t sector, const int32_t iRow, const int32_t iTrack, const bool goodLeg, GPUTPCGMPropagator& GPUrestrict() prop)
 {
   float Y, Z;
   float X = 0;
@@ -1114,12 +1183,12 @@ GPUd() float GPUTPCGMTrackParam::FindAdjacentClusters(const GPUTPCGMMerger& GPUr
   return FindAdjacentClusters(merger, sector, iRow, iTrack, goodLeg, Y, Z);
 }
 
-GPUd() float GPUTPCGMTrackParam::FindAdjacentClusters(const GPUTPCGMMerger& GPUrestrict() merger, int32_t sector, int32_t iRow, int32_t iTrack, bool goodLeg, float Y, float Z)
+GPUd() float GPUTPCGMTrackParam::FindAdjacentClusters(const GPUTPCGMMerger& GPUrestrict() merger, const int32_t sector, const int32_t iRow, const int32_t iTrack, const bool goodLeg, const float Y, const float Z)
 {
   const GPUParam& GPUrestrict() param = merger.Param();
   const GPUTPCTracker& GPUrestrict() tracker = *(merger.GetConstantMem()->tpcTrackers + sector);
   const GPUTPCRow& GPUrestrict() row = tracker.Row(iRow);
-  if (param.rec.tpc.disableMarkAdjacent & 1) {
+  if GPUCA_RTC_CONSTEXPR (GPUCA_GET_CONSTEXPR(param.rec.tpc, disableMarkAdjacent) & 1) {
     return -1e6f;
   }
 
@@ -1136,13 +1205,13 @@ GPUd() float GPUTPCGMTrackParam::FindAdjacentClusters(const GPUTPCGMMerger& GPUr
   return uncorrectedY;
 }
 
-GPUd() void GPUTPCGMTrackParam::FindAdjacentClustersUncorrectedPos(const GPUTPCGMMerger& GPUrestrict() merger, int32_t sector, int32_t iRow, int32_t iTrack, bool goodLeg, float uncorrectedY, float uncorrectedZ, float Z, float err2Y, float err2Z)
+GPUd() void GPUTPCGMTrackParam::FindAdjacentClustersUncorrectedPos(const GPUTPCGMMerger& GPUrestrict() merger, const int32_t sector, const int32_t iRow, const int32_t iTrack, const bool goodLeg, const float uncorrectedY, const float uncorrectedZ, const float Z, const float err2Y, const float err2Z)
 {
   const GPUParam& GPUrestrict() param = merger.Param();
   const GPUTPCTracker& GPUrestrict() tracker = *(merger.GetConstantMem()->tpcTrackers + sector);
   const GPUTPCRow& GPUrestrict() row = tracker.Row(iRow);
-  GPUglobalref() const cahit2* hits = tracker.HitData(row);
-  GPUglobalref() const calink* firsthit = tracker.FirstHitInBin(row);
+  GPUglobalref() const cahit2* GPUrestrict() hits = tracker.HitData(row);
+  GPUglobalref() const calink* GPUrestrict() firsthit = tracker.FirstHitInBin(row);
 
   const float zOffset = param.par.continuousTracking ? merger.GetConstantMem()->calibObjects.fastTransform->convVertexTimeToZOffset(sector, mTOffset, param.continuousMaxTimeBin) : 0; // TODO: do some validatiomns for the transform conv functions...
   const float y0 = row.Grid().YMin();
@@ -1151,12 +1220,12 @@ GPUd() void GPUTPCGMTrackParam::FindAdjacentClustersUncorrectedPos(const GPUTPCG
   const float stepZ = row.HstepZ();
   int32_t bin, ny, nz;
 
-  bool protect = CAMath::Abs(GetQPt() * param.qptB5Scaler) <= param.rec.tpc.rejectQPtB5 && goodLeg;
+  const bool protect = CAMath::Abs(GetQPt() * param.qptB5Scaler) <= param.rec.tpc.rejectQPtB5 && goodLeg;
   const float tubeMaxSize2 = protect ? param.rec.tpc.tubeProtectMaxSize2 : param.rec.tpc.tubeRemoveMaxSize2;
   const float tubeMinSize2 = protect ? param.rec.tpc.tubeProtectMinSize2 : 0.f;
   float tubeSigma2 = protect ? param.rec.tpc.tubeProtectSigma2 : param.rec.tpc.tubeRemoveSigma2;
-  uint32_t pad = CAMath::Float2UIntRn(GPUTPCGeometry::LinearY2Pad(sector, iRow, uncorrectedY));
-  float time = merger.GetConstantMem()->calibObjects.fastTransform->InverseTransformInTimeFrame(sector, uncorrectedZ + (param.par.continuousTracking ? merger.GetConstantMem()->calibObjects.fastTransform->convVertexTimeToZOffset(sector, mTOffset, param.continuousMaxTimeBin) : 0), param.continuousMaxTimeBin); // TODO: Simplify this call in TPCFastTransform
+  const uint32_t pad = CAMath::Float2UIntRn(GPUTPCGeometry::LinearY2Pad(sector, iRow, uncorrectedY));
+  const float time = merger.GetConstantMem()->calibObjects.fastTransform->InverseTransformInTimeFrame(sector, uncorrectedZ + (param.par.continuousTracking ? merger.GetConstantMem()->calibObjects.fastTransform->convVertexTimeToZOffset(sector, mTOffset, param.continuousMaxTimeBin) : 0), param.continuousMaxTimeBin); // TODO: Simplify this call in TPCFastTransform
   if (iRow < param.rec.tpc.tubeExtraProtectMinRow ||
       pad < param.rec.tpc.tubeExtraProtectEdgePads || pad >= (uint32_t)(GPUTPCGeometry::NPads(iRow) - param.rec.tpc.tubeExtraProtectEdgePads) ||
       param.GetUnscaledMult(time) / GPUTPCGeometry::Row2X(iRow) > param.rec.tpc.tubeExtraProtectMinOccupancy) {
@@ -1172,7 +1241,7 @@ GPUd() void GPUTPCGMTrackParam::FindAdjacentClustersUncorrectedPos(const GPUTPCG
   row.Grid().GetBinArea(uncorrectedY, uncorrectedZ + zOffset, tubeY, tubeZ, bin, ny, nz);
   const int32_t nBinsY = row.Grid().Ny();
   const int32_t idOffset = tracker.Data().ClusterIdOffset();
-  const int32_t* ids = &(tracker.Data().ClusterDataIndex()[row.HitNumberOffset()]);
+  const int32_t* GPUrestrict() ids = &(tracker.Data().ClusterDataIndex()[row.HitNumberOffset()]);
   uint32_t myWeight = (merger.TrackOrderAttach()[iTrack] << gputpcgmmergertypes::nPureFlags) | gputpcgmmergertypes::attachAttached | gputpcgmmergertypes::attachTube;
   GPUAtomic(uint32_t)* const weights = merger.ClusterAttachment();
   if (goodLeg) {
@@ -1187,7 +1256,7 @@ GPUd() void GPUTPCGMTrackParam::FindAdjacentClustersUncorrectedPos(const GPUTPCG
     const uint32_t hitFst = firsthit[mybin];
     const uint32_t hitLst = firsthit[mybin + ny + 1];
     for (uint32_t ih = hitFst; ih < hitLst; ih++) {
-      int32_t id = idOffset + ids[ih];
+      const int32_t id = idOffset + ids[ih];
       GPUAtomic(uint32_t)* const weight = weights + id;
       if constexpr (GPUCA_PAR_NO_ATOMIC_PRECHECK == 0) {
         if (myWeight <= *weight) {
@@ -1207,9 +1276,9 @@ GPUd() void GPUTPCGMTrackParam::FindAdjacentClustersUncorrectedPos(const GPUTPCG
   }
 }
 
-GPUdii() void GPUTPCGMTrackParam::StoreOuter(gputpcgmmergertypes::GPUTPCOuterParam* outerParam, float alpha)
+GPUdii() void GPUTPCGMTrackParam::StoreOuter(gputpcgmmergertypes::GPUTPCOuterParam* GPUrestrict() outerParam, const float alpha)
 {
-  CADEBUG(printf("\t%21sStorO   Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f, SP %5.2f   ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f\n", "", alpha, mX, mP[0], mP[1], mP[4], mP[2], sqrtf(mC[0]), sqrtf(mC[2]), sqrtf(mC[5]), sqrtf(mC[14])));
+  CADEBUG(printf("\t%21sStorO   Alpha %8.3f    , X %8.3f - Y %8.3f, Z %8.3f   -   QPt %7.2f, SP %5.2f   ---   Cov sY %8.3f sZ %8.3f sSP %8.3f sPt %8.3f\n", "", alpha, mX, mP[0], mP[1], mP[4], mP[2], sqrtf(CAMath::Max(0.f, mC[0])), sqrtf(CAMath::Max(0.f, mC[2])), sqrtf(CAMath::Max(0.f, mC[5])), sqrtf(CAMath::Max(0.f, mC[14]))));
   for (int32_t i = 0; i < 5; i++) {
     outerParam->P[i] = mP[i];
   }
@@ -1220,40 +1289,89 @@ GPUdii() void GPUTPCGMTrackParam::StoreOuter(gputpcgmmergertypes::GPUTPCOuterPar
   outerParam->alpha = alpha;
 }
 
-GPUdic(0, 1) void GPUTPCGMTrackParam::StoreLoopPropagation(const GPUTPCGMMerger& GPUrestrict() merger, int32_t sector, int32_t iRow, int32_t iTrack, bool outwards, float alpha)
+GPUdic(0, 1) int32_t GPUTPCGMTrackParam::StoreLoopPropagation(const GPUTPCGMMerger& GPUrestrict() merger, const int32_t sector, const int32_t iRow, const int32_t iTrack, const bool outwards, const bool inFlyDirection, const float alpha)
 {
   if (iRow == 0 || iRow == GPUTPCGeometry::NROWS - 1) {
-    return;
+    return 0;
   }
   if (CAMath::Abs(mP[2]) >= constants::MAX_SIN_PHI) { // TODO: How can we avoid this?
-    return;
+    return 0;
   }
   if (CAMath::Abs(mP[2]) < 0.75) {
-    return;
+    return -1;
   }
   if ((mP[2] * mP[4] < 0) ^ outwards) {
-    return;
+    return -1;
   }
 
-  uint32_t nLoopData = CAMath::AtomicAdd(&merger.Memory()->nLoopData, 1u);
-  if (nLoopData >= merger.NMaxTracks()) {
-    merger.raiseError(GPUErrors::ERROR_MERGER_LOOPER_OVERFLOW, nLoopData, merger.NMaxTracks());
-    CAMath::AtomicExch(&merger.Memory()->nLoopData, merger.NMaxTracks());
-    return;
+  const uint32_t n = CAMath::AtomicAdd(&merger.Memory()->nLoopData, 1u);
+  if (n >= merger.NMaxLoopExtrData()) { // Overlap with the FollowExtrapolation data at the end of the array is checked in the kernels
+    merger.raiseError(GPUErrors::ERROR_MERGER_LOOPER_OVERFLOW, n, merger.NMaxLoopExtrData(), 1);
+    CAMath::AtomicExch(&merger.Memory()->nLoopData, merger.NMaxLoopExtrData());
+    return 0;
   }
-  GPUTPCGMLoopData data;
+  GPUTPCGMLoopAndExtData data;
   data.param = *this;
   data.track = iTrack;
   data.alpha = alpha;
   data.sector = sector;
   data.row = iRow;
-  data.outwards = outwards;
-  merger.LoopData()[nLoopData] = data;
+  data.outwards = (uint8_t)outwards | ((uint8_t)inFlyDirection << 1);
+  merger.LoopAndExtData()[n] = data;
+  return 1;
 }
 
-GPUdii() void GPUTPCGMTrackParam::PropagateLooper(const GPUTPCGMMerger& GPUrestrict() merger, int32_t loopIdx)
+GPUd() void GPUTPCGMTrackParam::StoreFollowExtrapolation(const GPUTPCGMMerger& GPUrestrict() merger, const int32_t sector, const int32_t iRow, const int32_t iTrack, const bool outwards, const bool inFlyDirection, const float alpha)
 {
-  GPUTPCGMLoopData& data = merger.LoopData()[loopIdx];
+  const uint32_t n = CAMath::AtomicAdd(&merger.Memory()->nFollowExtrapolationData, 1u);
+  if (n >= merger.NMaxLoopExtrData()) {
+    merger.raiseError(GPUErrors::ERROR_MERGER_LOOPER_OVERFLOW, n, merger.NMaxLoopExtrData(), 2);
+    CAMath::AtomicExch(&merger.Memory()->nFollowExtrapolationData, merger.NMaxLoopExtrData());
+    return;
+  }
+  GPUTPCGMLoopAndExtData& GPUrestrict() data = merger.LoopAndExtData()[merger.NMaxLoopExtrData() - 1 - n];
+  data.param = *this;
+  data.track = iTrack;
+  data.alpha = alpha;
+  data.sector = sector;
+  data.row = iRow;
+  data.outwards = (uint8_t)outwards | ((uint8_t)inFlyDirection << 1);
+}
+
+GPUdii() void GPUTPCGMTrackParam::FollowExtrapolation(GPUTPCGMMerger& GPUrestrict() merger, const int32_t idx)
+{
+  const GPUTPCGMLoopAndExtData& GPUrestrict() data = merger.LoopAndExtData()[merger.NMaxLoopExtrData() - merger.Memory()->nFollowExtrapolationData + idx];
+  const GPUTPCGMMergedTrack& GPUrestrict() track = merger.MergedTracks()[data.track];
+  if (!track.OK()) {
+    return;
+  }
+  const GPUParam& GPUrestrict() param = merger.Param();
+  GPUTPCGMPropagator prop;
+  prop.SetMaterialTPC();
+  prop.SetPolynomialField(&param.polynomialField);
+  prop.SetMaxSinPhi(constants::MAX_SIN_PHI);
+  prop.SetSeedingErrors(false);
+  prop.SetFitInProjections(true);
+  prop.SetPropagateBzOnly(param.rec.fitPropagateBzOnly == -1 ? true : param.rec.fitPropagateBzOnly);
+  prop.SetMatLUT(nullptr);
+  GPUTPCGMTrackParam t = data.param;
+  prop.SetTrack(&t, data.alpha);
+  ExtrapolationState es;
+  es.lastGoodRow = es.lastExtrapolateRow = es.lastFoundRow = data.row;
+  es.consecGoodRows = param.rec.tpc.rebuildTrackExtrMinConsecGoodRows; // Assume the last hit was accepted in the fit
+  es.segmentRows = 0;
+  es.segmentStartChi2 = t.mChi2;
+  es.lastFoundX = es.lastFoundAlpha = 0.f;
+  es.revert = false;
+  int8_t sector = data.sector;
+  int16_t nAvgCharge = 0;
+  float sumInvSqrtCharge = 0.f; // Not used by ExtrapolateRows<true>
+  t.ExtrapolateRows<true>(merger, nullptr, prop, es, sector, data.row, (data.outwards & 1) ? 1 : -1, data.outwards & 2, true, sumInvSqrtCharge, nAvgCharge, 0.f, data.track, 1 + (track.Leg() == 0), param.rec.tpc.followExtrapolationMaxCov, t.mP[4]);
+}
+
+GPUdii() void GPUTPCGMTrackParam::PropagateLooper(const GPUTPCGMMerger& GPUrestrict() merger, const int32_t loopIdx)
+{
+  const GPUTPCGMLoopAndExtData& GPUrestrict() data = merger.LoopAndExtData()[loopIdx];
   if (!merger.MergedTracks()[data.track].OK()) {
     return;
   }
@@ -1266,23 +1384,23 @@ GPUdii() void GPUTPCGMTrackParam::PropagateLooper(const GPUTPCGMMerger& GPUrestr
   prop.SetFitInProjections(true);
   prop.SetPropagateBzOnly(false);
 
-  prop.SetTrack(&data.param, data.alpha);
+  GPUTPCGMTrackParam t = data.param;
+  prop.SetTrack(&t, data.alpha);
   if (merger.Param().rec.tpc.looperFollowMode == 1) {
-    data.param.FindAdjacentClustersLooperFollow(merger, prop, data.sector, data.track, data.outwards);
+    t.FindAdjacentClustersLooperFollow(merger, prop, data.sector, data.track, data.outwards & 1, data.outwards & 2);
   } else {
-    data.param.FindAdjacentClustersLooperMirror(merger, data.sector, data.row, data.track, data.outwards, prop);
+    t.FindAdjacentClustersLooperMirror(merger, data.sector, data.row, data.track, data.outwards & 1, prop);
   }
 }
 
-GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperFollow(const GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMPropagator& GPUrestrict() prop, int32_t sector, const int32_t iTrack, const bool up)
+GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperFollow(const GPUTPCGMMerger& GPUrestrict() merger, GPUTPCGMPropagator& GPUrestrict() prop, int8_t sector, const int32_t iTrack, const bool up, const bool inFlyDirection)
 {
-  float toX = mX;
-  bool inFlyDirection = (merger.MergedTracks()[iTrack].Leg() & 1) ^ up;
+  const float toX = mX;
 
   const GPUParam& GPUrestrict() param = merger.Param();
-  bool right = (mP[2] < 0) ^ up;
-  const int32_t sectorSide = sector >= (int32_t)(GPUTPCGeometry::NSECTORS / 2) ? (GPUTPCGeometry::NSECTORS / 2) : 0;
-  float lrFactor = right ^ !up ? 1.f : -1.f;
+  const bool right = (mP[2] < 0) ^ up;
+  const int8_t sectorSide = sector >= (int8_t)(GPUTPCGeometry::NSECTORS / 2) ? (GPUTPCGeometry::NSECTORS / 2) : 0;
+  const float lrFactor = right ^ !up ? 1.f : -1.f;
   // clang-format off
   CADEBUG(printf("\nCIRCLE Track %d: Sector %d Alpha %f X %f Y %f Z %f SinPhi %f DzDs %f QPt %f - Right %d Up %d lrFactor %f\n", iTrack, sector, prop.GetAlpha(), mX, mP[0], mP[1], mP[2], mP[3], mP[4], (int32_t)right, (int32_t)up, lrFactor));
   // clang-format on
@@ -1294,33 +1412,33 @@ GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperFollow(const GPUTPCGM
   uint32_t maxTries = 100;
   while (true) {
     while (CAMath::Abs(mX) <= CAMath::Abs(mP[0]) * CAMath::Tan(GPUTPCGeometry::kSectAngle() / 2.f) + 0.1f) {
+      float localX = -mP[0] * lrFactor;
       if (maxTries-- == 0) {
         return;
       }
       if (CAMath::Abs(mP[2]) > 0.7f) {
         return;
       }
-      if (up ? (-mP[0] * lrFactor > GPUTPCGeometry::Row2X(GPUTPCGeometry::NROWS - 1)) : (-mP[0] * lrFactor < GPUTPCGeometry::Row2X(0))) {
+      if (up ? (localX > GPUTPCGeometry::Row2X(GPUTPCGeometry::NROWS - 1)) : (localX < GPUTPCGeometry::Row2X(0))) {
         return;
       }
-      if (!((up ? (-mP[0] * lrFactor >= toX) : (-mP[0] * lrFactor <= toX)) || (right ^ (mP[2] > 0)))) {
+      if (!((up ? (localX >= toX) : (localX <= toX)) || (right ^ (mP[2] > 0)))) {
         return;
       }
-      int32_t err = prop.PropagateToXAlpha(mX + (up ? 1.f : -1.f), prop.GetAlpha(), inFlyDirection);
+      const int8_t err = prop.PropagateToXAlpha(mX + (up ? 1.f : -1.f), prop.GetAlpha(), inFlyDirection);
       if (err) {
         CADEBUG(printf("\t\tpropagation error (%d)\n", err));
         return;
       }
       CADEBUG(printf("\tPropagated to y = %f: X %f Z %f SinPhi %f\n", mX, mP[0], mP[1], mP[2]));
-      for (uint32_t j = 0; j < GPUTPCGeometry::NROWS; j++) { // TODO: Avoid iterating over all rows
-        while (j < GPUTPCGeometry::NROWS - 1 && !(CAMath::Abs(GPUTPCGeometry::Row2X(j) - (-mP[0] * lrFactor)) < 1.5f)) {
-          j++; // Skip the rows out of reach in a loop of its own, so that the threads of a GPU warp reach the attachment together
-        }
-        float rowX = GPUTPCGeometry::Row2X(j);
-        if (CAMath::Abs(rowX - (-mP[0] * lrFactor)) < 1.5f) {
-          CADEBUG(printf("\t\tAttempt row %d (X %f Y %f Z %f)\n", j, rowX, mX * lrFactor, mP[1]));
-          FindAdjacentClusters(merger, sector, j, iTrack, false, mX * lrFactor, mP[1]);
-        }
+      localX = -mP[0] * lrFactor;
+      uint32_t j = CAMath::Max(0.f, GPUTPCGeometry::X2Row(localX) - 2.5f);
+      while (j < GPUTPCGeometry::NROWS && !(GPUTPCGeometry::Row2X(j) - localX > -1.5f)) {
+        j++;
+      }
+      for (float rowX; j < GPUTPCGeometry::NROWS && (rowX = GPUTPCGeometry::Row2X(j), rowX - localX < 1.5f); j++) {
+        CADEBUG(printf("\t\tAttempt row %d (X %f Y %f Z %f)\n", j, rowX, mX * lrFactor, mP[1]));
+        FindAdjacentClusters(merger, sector, j, iTrack, false, mX * lrFactor, mP[1]);
       }
     }
     if (maxTries-- == 0) {
@@ -1336,7 +1454,7 @@ GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperFollow(const GPUTPCGM
       }
     }
     CADEBUG(printf("\tRotating to sector %d: %f --> %f\n", sector, prop.GetAlpha(), param.Alpha(sector) + (CAMath::Pi() / 2.f) * lrFactor));
-    int32_t err = prop.RotateToAlpha(param.Alpha(sector) + (CAMath::Pi() / 2.f) * lrFactor);
+    const int8_t err = prop.RotateToAlpha(param.Alpha(sector) + (CAMath::Pi() / 2.f) * lrFactor);
     if (err) {
       CADEBUG(printf("Rotation Error %d\n", err));
       return;
@@ -1345,26 +1463,26 @@ GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperFollow(const GPUTPCGM
   }
 }
 
-GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperMirror(const GPUTPCGMMerger& GPUrestrict() merger, int32_t sector, int32_t iRow, const int32_t iTrack, const bool up, const GPUTPCGMPropagator& GPUrestrict() prop)
+GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperMirror(const GPUTPCGMMerger& GPUrestrict() merger, const int32_t sector, const int32_t iRow, const int32_t iTrack, const bool up, const GPUTPCGMPropagator& GPUrestrict() prop)
 {
   // Note that the coordinate system is rotated by 90 degree swapping X and Y!
   float X = mP[2] > 0 ? mP[0] : -mP[0];
   float Y = mP[2] > 0 ? -mX : mX;
   float Z = mP[1];
   float SinPhi = CAMath::Sqrt(1 - mP[2] * mP[2]) * (mP[2] > 0 ? -1 : 1);
-  float b = prop.GetBz(prop.GetAlpha(), mX, mP[0], mP[1]);
+  const float b = prop.GetBz(prop.GetAlpha(), mX, mP[0], mP[1]);
 
-  float dx = up ? 1.f : -1.f;
+  const float dx = up ? 1.f : -1.f;
   const float myRowX = GPUTPCGeometry::Row2X(iRow);
   // printf("\nAttachMirror sector %d row %d outwards %d\n", (int)sector, (int)iRow, (int)outwards);
   // printf("X %f Y %f Z %f SinPhi %f -->\n", mX, mP[0], mP[1], mP[2]);
   // printf("X %f Y %f Z %f SinPhi %f, dx %f\n", X, Y, Z, SinPhi, dx);
   uint32_t maxTries = 100;
   while (maxTries--) {
-    float ex = CAMath::Sqrt(1 - SinPhi * SinPhi);
-    float exi = 1.f / ex;
-    float dxBzQ = dx * -b * mP[4];
-    float newSinPhi = SinPhi + dxBzQ;
+    const float ex = CAMath::Sqrt(1 - SinPhi * SinPhi);
+    const float exi = 1.f / ex;
+    const float dxBzQ = dx * -b * mP[4];
+    const float newSinPhi = SinPhi + dxBzQ;
     if (CAMath::Abs(newSinPhi) > constants::MAX_SIN_PHI_LOW) {
       // printf("Abort, newSinPhi %f\n", newSinPhi);
       return;
@@ -1373,9 +1491,9 @@ GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperMirror(const GPUTPCGM
       // printf("Finished, newSinPhi %f\n", newSinPhi);
       return;
     }
-    float dS = dx * exi;
-    float h2 = dS * exi * exi;
-    float h4 = .5f * h2 * dxBzQ;
+    const float dS = dx * exi;
+    const float h2 = dS * exi * exi;
+    const float h4 = .5f * h2 * dxBzQ;
 
     X += dx;
     Y += dS * SinPhi + h4;
@@ -1387,11 +1505,10 @@ GPUdi() void GPUTPCGMTrackParam::FindAdjacentClustersLooperMirror(const GPUTPCGM
     }
 
     // printf("count %d: At X %f Y %f Z %f SinPhi %f\n", maxTries, mP[2] > 0 ? -Y : Y, mP[2] > 0 ? X : -X, Z, SinPhi);
-    float paramX = mP[2] > 0 ? -Y : Y;
-    int32_t step = up ? 1 : -1;
-    int32_t found = 0;
-    for (int32_t j = iRow; j >= 0 && j < (int32_t)GPUTPCGeometry::NROWS && found < 3; j += step) {
-      float rowX = mX + GPUTPCGeometry::Row2X(j) - myRowX;
+    const float paramX = mP[2] > 0 ? -Y : Y;
+    const int8_t step = up ? 1 : -1;
+    for (int16_t j = iRow; j >= 0 && j < (int16_t)GPUTPCGeometry::NROWS; j += step) {
+      const float rowX = mX + GPUTPCGeometry::Row2X(j) - myRowX;
       if (CAMath::Abs(rowX - paramX) < 1.5f) {
         // printf("Attempt row %d at y %f\n", j, X);
         FindAdjacentClusters(merger, sector, j, iTrack, false, mP[2] > 0 ? X : -X, Z);
@@ -1406,15 +1523,15 @@ GPUd() float GPUTPCGMTrackParam::ShiftZ(const GPUTPCGMMergedTrackHit* GPUrestric
     N = 1;
   }
   const auto& GPUrestrict() cls = merger.GetConstantMem()->ioPtrs.clustersNative->clustersLinear;
-  float z0 = cls[clusters[0].num].getTime(), zn = cls[clusters[N - 1].num].getTime();
+  const float z0 = cls[clusters[0].num].getTime(), zn = cls[clusters[N - 1].num].getTime();
   const auto tmp = zn > z0 ? std::array<float, 3>{zn, z0, GPUTPCGeometry::Row2X(clusters[N - 1].row)} : std::array<float, 3>{z0, zn, GPUTPCGeometry::Row2X(clusters[0].row)};
   return ShiftZ(merger, clusters[0].sector, tmp[0], tmp[1], tmp[2]);
 }
 
-GPUd() float GPUTPCGMTrackParam::ShiftZ(const GPUTPCGMMerger& GPUrestrict() merger, uint32_t sector, float cltmax, float cltmin, float clx)
+GPUd() float GPUTPCGMTrackParam::ShiftZ(const GPUTPCGMMerger& GPUrestrict() merger, const uint32_t sector, const float cltmax, const float cltmin, const float clx)
 {
   const GPUParam& GPUrestrict() param = merger.Param();
-  if (!param.par.continuousTracking) {
+  if GPUCA_RTC_CONSTEXPR (!GPUCA_GET_CONSTEXPR(param.par, continuousTracking)) {
     return 0.f;
   }
   float deltaZ = 0.f;
@@ -1446,7 +1563,7 @@ GPUd() float GPUTPCGMTrackParam::ShiftZ(const GPUTPCGMMerger& GPUrestrict() merg
   }
 
   if (!beamlineReached) {
-    float refZ = ((sector < GPUTPCGeometry::NSECTORS / 2) ? param.rec.tpc.defaultZOffsetOverR : -param.rec.tpc.defaultZOffsetOverR) * clx;
+    const float refZ = ((sector < GPUTPCGeometry::NSECTORS / 2) ? param.rec.tpc.defaultZOffsetOverR : -param.rec.tpc.defaultZOffsetOverR) * clx;
     float basez;
     merger.GetConstantMem()->calibObjects.fastTransform->TransformIdealZ(sector, cltmax, basez, mTOffset);
     deltaZ = basez - refZ;
@@ -1455,7 +1572,7 @@ GPUd() float GPUTPCGMTrackParam::ShiftZ(const GPUTPCGMMerger& GPUrestrict() merg
   return -ConstrainZ(merger, sector, cltmax, cltmin, deltaZ);
 }
 
-GPUd() float GPUTPCGMTrackParam::ConstrainZ(const GPUTPCGMMerger& GPUrestrict() merger, uint32_t sector, float cltmax, float cltmin, float deltaZ)
+GPUd() float GPUTPCGMTrackParam::ConstrainZ(const GPUTPCGMMerger& GPUrestrict() merger, const uint32_t sector, const float cltmax, const float cltmin, float deltaZ)
 {
   const float maxT = cltmin - merger.GetConstantMem()->calibObjects.fastTransform->getT0();
   const float minT = cltmax - merger.GetConstantMem()->calibObjects.fastTransform->getMaxDriftTime(sector);
@@ -1478,18 +1595,18 @@ GPUd() float GPUTPCGMTrackParam::ConstrainZ(const GPUTPCGMMerger& GPUrestrict() 
 
 GPUd() bool GPUTPCGMTrackParam::CheckCov() const
 {
-  const float* c = mC;
-  bool ok = c[0] >= 0 && c[2] >= 0 && c[5] >= 0 && c[9] >= 0 && c[14] >= 0 && (c[1] * c[1] <= c[2] * c[0]) && (c[3] * c[3] <= c[5] * c[0]) && (c[4] * c[4] <= c[5] * c[2]) && (c[6] * c[6] <= c[9] * c[0]) && (c[7] * c[7] <= c[9] * c[2]) && (c[8] * c[8] <= c[9] * c[5]) &&
-            (c[10] * c[10] <= c[14] * c[0]) && (c[11] * c[11] <= c[14] * c[2]) && (c[12] * c[12] <= c[14] * c[5]) && (c[13] * c[13] <= c[14] * c[9]);
+  const float* GPUrestrict() c = mC;
+  const bool ok = c[0] >= 0 && c[2] >= 0 && c[5] >= 0 && c[9] >= 0 && c[14] >= 0 && (c[1] * c[1] <= c[2] * c[0]) && (c[3] * c[3] <= c[5] * c[0]) && (c[4] * c[4] <= c[5] * c[2]) && (c[6] * c[6] <= c[9] * c[0]) && (c[7] * c[7] <= c[9] * c[2]) && (c[8] * c[8] <= c[9] * c[5]) &&
+                  (c[10] * c[10] <= c[14] * c[0]) && (c[11] * c[11] <= c[14] * c[2]) && (c[12] * c[12] <= c[14] * c[5]) && (c[13] * c[13] <= c[14] * c[9]);
   return ok;
 }
 
-GPUd() bool GPUTPCGMTrackParam::CheckNumericalQuality(float overrideCovYY) const
+GPUd() bool GPUTPCGMTrackParam::CheckNumericalQuality(const float overrideCovYY) const
 {
   //* Check that the track parameters and covariance matrix are reasonable
   bool ok = CAMath::Finite(mX) && CAMath::Finite(mChi2);
   // CADEBUG(printf("OK %d - %f - ", (int32_t)ok, mX); for (int32_t i = 0; i < 5; i++) { printf("%f ", mP[i]); } printf(" - "); for (int32_t i = 0; i < 15; i++) { printf("%f ", mC[i]); } printf("\n"));
-  const float* c = mC;
+  const float* GPUrestrict() c = mC;
   for (int32_t i = 0; i < 15; i++) {
     ok = ok && CAMath::Finite(c[i]);
   }
@@ -1509,12 +1626,12 @@ GPUd() bool GPUTPCGMTrackParam::CheckNumericalQuality(float overrideCovYY) const
 }
 
 template <bool rebuiltKernel, bool retryAttempt>
-GPUdii() void GPUTPCGMTrackParam::RefitTrack(GPUTPCGMMergedTrack& GPUrestrict() track, int32_t iTrk, GPUTPCGMMerger& GPUrestrict() merger)
+GPUdii() void GPUTPCGMTrackParam::RefitTrack(GPUTPCGMMergedTrack& GPUrestrict() track, const int32_t iTrk, GPUTPCGMMerger& GPUrestrict() merger)
 {
-  if (!track.OK()) {
+  if (!track.OK() || track.NClusters() == 0) {
     return;
   }
-  const bool rebuilt = retryAttempt ? merger.Param().rec.tpc.rebuildTrackInFit : rebuiltKernel;
+  GPUCA_RTC_CONSTEXPR const bool rebuilt = retryAttempt ? GPUCA_GET_CONSTEXPR(merger.Param().rec.tpc, rebuildTrackInFit) : rebuiltKernel;
 
   CADEBUG3(if (GPUCA_CADEBUG_ENABLED >= 2) { static const std::set<int32_t> dbgTracks = []() { std::set<int32_t> m; if (const char* e = getenv("DEBUG_TRACK")) { std::string s(e); for (char* t = strtok(s.data(), ";, \n\t"); t; t = strtok(nullptr, ";, \n\t")) { m.insert(atoi(t)); } } return m; }(); CADEBUG_CONDITION = dbgTracks.count(iTrk); });
 
@@ -1522,7 +1639,8 @@ GPUdii() void GPUTPCGMTrackParam::RefitTrack(GPUTPCGMMergedTrack& GPUrestrict() 
   int32_t NTolerated = 0; // Clusters not fit but tollerated for track length cut
   GPUTPCGMTrackParam t = track.Param();
   float Alpha = track.Alpha();
-  GPUTPCGMMergerRebuildTmp tmpRowsData, *tmpRows = (merger.Param().rec.tpc.rebuildTrackInFit && !rebuilt) ? &tmpRowsData : nullptr; // Filled by the candidate search, used only with GPUCA_PAR_TPC_MERGER_REBUILD_CONSTRAINED_ROW_MEMORY == 2
+  GPUTPCGMMergerRebuildTmp tmpRowsData;
+  GPUTPCGMMergerRebuildTmp* const GPUrestrict() tmpRows = (merger.Param().rec.tpc.rebuildTrackInFit && !rebuilt) ? &tmpRowsData : nullptr; // Filled by the candidate search, used only with GPUCA_PAR_TPC_MERGER_REBUILD_CONSTRAINED_ROW_MEMORY == 2
   if (tmpRows) {
     merger.ClearRebuildTmpRows(iTrk, tmpRows);
   }
@@ -1534,7 +1652,7 @@ GPUdii() void GPUTPCGMTrackParam::RefitTrack(GPUTPCGMMergedTrack& GPUrestrict() 
       merger.Clusters()[track.FirstClusterRef() + i].state &= GPUTPCGMMergedTrackHit::clustererAndSharedFlags;
     }
     CADEBUG(printf("Track rejected, marking for retry\n"));
-    uint32_t nRefit = CAMath::AtomicAdd(&merger.Memory()->nRetryRefit, 1u);
+    const uint32_t nRefit = CAMath::AtomicAdd(&merger.Memory()->nRetryRefit, 1u);
     merger.RetryRefitIds()[nRefit] = iTrk; // TODO: With rebuildTrackInFit the retry runs on the rebuilt clusters, so it cannot recover tracks that lost their clusters in the rebuild
     return;
   }
@@ -1558,7 +1676,7 @@ GPUdii() void GPUTPCGMTrackParam::RefitTrack(GPUTPCGMMergedTrack& GPUrestrict() 
     track.Param() = t;
     track.Alpha() = Alpha;
   }
-  if (!merger.Param().rec.tpc.rebuildTrackInFit || rebuilt) {
+  if GPUCA_RTC_CONSTEXPR (!GPUCA_GET_CONSTEXPR(merger.Param().rec.tpc, rebuildTrackInFit) || rebuilt) {
     track.SetNClustersFitted(nTrackHits);
   }
 
@@ -1566,21 +1684,21 @@ GPUdii() void GPUTPCGMTrackParam::RefitTrack(GPUTPCGMMergedTrack& GPUrestrict() 
 }
 
 #ifndef GPUCA_GPUCODE // The host needs explicit instantiations, RefitTrack is called from another compilation unit
-template void GPUTPCGMTrackParam::RefitTrack<false, false>(GPUTPCGMMergedTrack& track, int32_t iTrk, GPUTPCGMMerger& merger);
-template void GPUTPCGMTrackParam::RefitTrack<true, false>(GPUTPCGMMergedTrack& track, int32_t iTrk, GPUTPCGMMerger& merger);
-template void GPUTPCGMTrackParam::RefitTrack<false, true>(GPUTPCGMMergedTrack& track, int32_t iTrk, GPUTPCGMMerger& merger);
+template void GPUTPCGMTrackParam::RefitTrack<false, false>(GPUTPCGMMergedTrack& track, const int32_t iTrk, GPUTPCGMMerger& merger);
+template void GPUTPCGMTrackParam::RefitTrack<true, false>(GPUTPCGMMergedTrack& track, const int32_t iTrk, GPUTPCGMMerger& merger);
+template void GPUTPCGMTrackParam::RefitTrack<false, true>(GPUTPCGMMergedTrack& track, const int32_t iTrk, GPUTPCGMMerger& merger);
 #endif
 
-GPUd() void GPUTPCGMTrackParam::Rotate(float alpha)
+GPUd() void GPUTPCGMTrackParam::Rotate(const float alpha)
 {
   float cA, sA;
   CAMath::SinCos(alpha, sA, cA);
-  float x0 = mX;
-  float sinPhi0 = mP[2], cosPhi0 = CAMath::Sqrt(1 - mP[2] * mP[2]);
-  float cosPhi = cosPhi0 * cA + sinPhi0 * sA;
-  float sinPhi = -cosPhi0 * sA + sinPhi0 * cA;
-  float j0 = cosPhi0 / cosPhi;
-  float j2 = cosPhi / cosPhi0;
+  const float x0 = mX;
+  const float sinPhi0 = mP[2], cosPhi0 = CAMath::Sqrt(1 - mP[2] * mP[2]);
+  const float cosPhi = cosPhi0 * cA + sinPhi0 * sA;
+  const float sinPhi = -cosPhi0 * sA + sinPhi0 * cA;
+  const float j0 = cosPhi0 / cosPhi;
+  const float j2 = cosPhi / cosPhi0;
   mX = x0 * cA + mP[0] * sA;
   mP[0] = -x0 * sA + mP[0] * cA;
   mP[2] = sinPhi;

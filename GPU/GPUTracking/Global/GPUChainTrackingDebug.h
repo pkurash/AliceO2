@@ -21,7 +21,7 @@
 
 namespace o2::gpu
 {
-// NOTE: Values below 262144 are activated by default with --debug 6 in GPUSettingsList.h::debugMask
+// NOTE: Values below 262144 are activated by default with --debug 6 in GPUSettingsList.template::debugMask
 enum GPUChainTrackingDebugFlags : uint32_t {
   TPCSectorTrackingData = 1 << 0,
   TPCPreLinks = 1 << 1,
@@ -46,7 +46,8 @@ enum GPUChainTrackingDebugFlags : uint32_t {
   TPCClustererSuppressedPeaks = 1 << 20,
   TPCClustererChargeMap = 1 << 21,
   TPCClustererChargeMapSplit = 1 << 22,
-  TPCClustererZeroedCharges = 1 << 23
+  TPCClustererZeroedCharges = 1 << 23,
+  TPCOccupancyMap = 1 << 24
 };
 
 template <class T, class S, typename... Args>

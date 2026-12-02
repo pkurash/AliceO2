@@ -54,6 +54,7 @@
   #define GPUgeneric()                              // reference / ptr to generic address space
   #define GPUbarrier()                              // synchronize all GPU threads in block
   #define GPUbarrierWarp()                          // synchronize threads inside warp
+  #define GPUbarrierWarpAlive()                     // GPUbarrierWarp() where threads may skip it or have exited (e.g. warp reconvergence in loops), empty where the backend requires all threads
   #define GPUAtomic(type) type                      // atomic variable type
   #define GPUsharedref()                            // reference / ptr to shared memory
   #define GPUglobalref()                            // reference / ptr to global memory
@@ -100,21 +101,14 @@
   #if defined(__OPENCL__) && !defined(__clang__)
     #define GPUbarrier() work_group_barrier(mem_fence::global | mem_fence::local)
     #define GPUbarrierWarp() sub_group_barrier(mem_fence::global | mem_fence::local)
+    #define GPUbarrierWarpAlive()
     #define GPUAtomic(type) atomic<type>
     static_assert(sizeof(atomic<uint32_t>) == sizeof(uint32_t), "Invalid size of atomic type");
   #else
     #define GPUbarrier() barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
     #define GPUbarrierWarp() sub_group_barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
-    #if defined(__OPENCL__) && defined(GPUCA_OPENCL_CLANG_C11_ATOMICS)
-      namespace o2 { namespace gpu {
-      template <class T> struct oclAtomic;
-      template <> struct oclAtomic<uint32_t> {typedef atomic_uint t;};
-      static_assert(sizeof(oclAtomic<uint32_t>::t) == sizeof(uint32_t), "Invalid size of atomic type");
-      }}
-      #define GPUAtomic(type) o2::gpu::oclAtomic<type>::t
-    #else
-      #define GPUAtomic(type) volatile type
-    #endif
+    #define GPUbarrierWarpAlive()
+    #define GPUAtomic(type) volatile type
   #endif
   #if !defined(__OPENCL__) // Other special defines for OpenCL 1
     #define GPUCA_USE_TEMPLATE_ADDRESS_SPACES // TODO: check if we can make this (partially, where it is already implemented) compatible with OpenCL CPP
@@ -126,25 +120,7 @@
   #if (!defined(__OPENCL__) || !defined(GPUCA_NO_CONSTANT_MEMORY))
     #define GPUconstantref() GPUconstant()
   #endif
-#elif defined(__METAL__) //Defines for Metal Shading Language
-  // ADDRESS SPACES. This backend targets MSL 4.1 (macOS 27) and later only --
-  // see -std=metal4.1 in the CMakeLists, which fails the build on anything
-  // older rather than miscompiling quietly.
-  //
-  // That version is what makes the port tractable: up to MSL 4.0 a member
-  // function's implicit `this` is `thread`, which is wrong for us, since most
-  // objects the kernels touch live in `device` memory. Pinning defaulted
-  // constructors and operators to `device` was the 4.0 workaround, and it made
-  // the same type unusable in `thread` or `threadgroup`. In 4.1 an unannotated
-  // `this` is GENERIC and resolves to whichever address space the object is in
-  // -- the C++ semantics this codebase already assumes -- so GPUdDefault()
-  // needs nothing at all. The compiler resolves it statically in almost every
-  // case; it only falls back to a runtime branch where it cannot see through,
-  // such as argument buffers or dynamic libraries.
-  //
-  // The *ref() macros below stay explicit even so. They are already correct
-  // from the OpenCL port, an explicit annotation is never slower than a generic
-  // one, and `constant` is not covered by generic pointers at all.
+#elif defined(__METAL__) //Defines for Metal Shading Language: ADDRESS SPACES. This backend targets MSL 4.1 (macOS 27) and later only
   #define GPUdDefault()                             // generic `this` (MSL 4.1+)
   #define GPUd()
   #define GPUhdDefault()
@@ -173,6 +149,7 @@
   #define GPUdouble() float
   #define GPUbarrier() threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)
   #define GPUbarrierWarp() simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)
+  #define GPUbarrierWarpAlive()
   #define GPUAtomic(type) type                      // atomic variable type
 #elif defined(__HIPCC__) //Defines for HIP
   #define GPUd() __device__
@@ -189,21 +166,14 @@
   #define GPUhdni() __host__ __device__
   #define GPUg() __global__
   #define GPUshared() __shared__
-  #if defined(GPUCA_GPUCODE_DEVICE) && 0 // TODO: Fix for HIP
-    #define GPUCA_USE_TEMPLATE_ADDRESS_SPACES
-    #define GPUglobal() __attribute__((address_space(1)))
-    #define GPUglobalref() GPUglobal()
-    #define GPUconstantref() __attribute__((address_space(4)))
-    #define GPUsharedref() __attribute__((address_space(3)))
-  #else
-    #define GPUglobal()
-  #endif
+  #define GPUglobal()
   #define GPUconstant() __constant__
   #define GPUconstexpr() constexpr __constant__
   #define GPUprivate()
   #define GPUgeneric()
   #define GPUbarrier() __syncthreads()
   #define GPUbarrierWarp()
+  #define GPUbarrierWarpAlive()
   #define GPUAtomic(type) type
 #elif defined(__CUDACC__) //Defines for CUDA
   #ifndef GPUCA_GPUCODE_DEVICE
@@ -231,6 +201,7 @@
   #define GPUgeneric()
   #define GPUbarrier() __syncthreads()
   #define GPUbarrierWarp() __syncwarp()
+  #define GPUbarrierWarpAlive() GPUbarrierWarp()
   #define GPUAtomic(type) type
 #endif
 
@@ -279,10 +250,7 @@
   #define get_group_id(dim) (blockIdx.x)
 #elif defined(__OPENCL__)
   // Using OpenCL defaults
-#elif defined(__METAL__)
-  // MSL has no work-item builtins. They arrive as attributes on the entry point,
-  // named there after the nBlocks / nThreads / iBlock / iThread that Thread()
-  // already takes, so these resolve both there and in every function below it.
+#elif defined(__METAL__) // MSL has no work-item builtins. They arrive as attributes on the entry point, named there after the nBlocks / nThreads / iBlock / iThread that Thread() already takes, so these resolve both there and in every function below it.
   #define get_global_id(dim) (iBlock * nThreads + iThread)
   #define get_global_size(dim) (nBlocks * nThreads)
   #define get_num_groups(dim) (nBlocks)
@@ -298,9 +266,7 @@
   #define get_group_id(dim) iBlock
 #endif
 
-// A device function that uses the helpers above but has none of the indices in
-// scope needs them passed in on Metal, where they are ordinary parameters.
-// Both expand to nothing everywhere else, and go last in the parameter list.
+// A device function that uses the helpers above but has none of the indices in scope needs them passed in on Metal, where they are ordinary parameters. Both expand to nothing everywhere else, and go last in the parameter list.
 #ifdef __METAL__
   #define GPUCA_THREAD_INFO_DECL , int32_t nBlocks, int32_t nThreads, int32_t iBlock, int32_t iThread
   #define GPUCA_THREAD_INFO_PROVIDE , nBlocks, nThreads, iBlock, iThread
@@ -309,5 +275,4 @@
   #define GPUCA_THREAD_INFO_PROVIDE
 #endif
 
-// clang-format on
-#endif
+#endif // clang-format on

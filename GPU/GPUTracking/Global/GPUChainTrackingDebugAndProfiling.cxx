@@ -195,7 +195,7 @@ void GPUChainTracking::PrintMemoryRelations()
 void GPUChainTracking::PrepareKernelDebugOutput()
 {
 #ifdef GPUCA_KERNEL_DEBUGGER_OUTPUT
-  const auto& threadContext = GetThreadContext();
+  const auto& holdContext = GetThreadContext();
   if (mRec->IsGPU()) {
     SetupGPUProcessor(&processors()->debugOutput, false);
     WriteToConstantMemory(RecoStep::NoRecoStep, (char*)&processors()->debugOutput - (char*)processors(), &processorsShadow()->debugOutput, sizeof(processors()->debugOutput), -1);
@@ -208,7 +208,7 @@ void GPUChainTracking::PrepareKernelDebugOutput()
 void GPUChainTracking::PrintKernelDebugOutput()
 {
 #ifdef GPUCA_KERNEL_DEBUGGER_OUTPUT
-  const auto& threadContext = GetThreadContext();
+  const auto& holdContext = GetThreadContext();
   TransferMemoryResourcesToHost(RecoStep::NoRecoStep, &processors()->debugOutput, -1);
   processors()->debugOutput.Print();
 #endif
@@ -216,11 +216,13 @@ void GPUChainTracking::PrintKernelDebugOutput()
 
 void GPUChainTracking::PrintOutputStat()
 {
-  int32_t nTracks = 0, nAttachedClusters = 0, nAttachedClustersFitted = 0, nAdjacentClusters = 0;
+  int32_t nTracks = 0, nAttachedClusters = 0, nAttachedClustersFitted = 0, nAdjacentClusters = 0, nCompressedClusters = 0;
   uint32_t nCls = GetProcessingSettings().doublePipeline ? mIOPtrs.clustersNative->nClustersTotal : processors()->tpcMerger.NClusters();
+  const char* outputType = "";
   if (GetProcessingSettings().createO2Output > 1) {
     nTracks = mIOPtrs.nOutputTracksTPCO2;
     nAttachedClusters = mIOPtrs.nMergedTrackHits;
+    outputType = "O2";
   } else {
     for (uint32_t k = 0; k < mIOPtrs.nMergedTracks; k++) {
       if (mIOPtrs.mergedTracks[k].OK()) {
@@ -237,6 +239,11 @@ void GPUChainTracking::PrintOutputStat()
         nAdjacentClusters++;
       }
     }
+    outputType = "GPU";
+  }
+  if (mIOPtrs.tpcCompressedClusters) {
+    o2::tpc::CompressedClusters c = *mIOPtrs.tpcCompressedClusters;
+    nCompressedClusters = c.nAttachedClusters + c.nUnattachedClusters;
   }
 
   char trdText[1024] = "";
@@ -256,7 +263,45 @@ void GPUChainTracking::PrintOutputStat()
     }
     snprintf(trdText, 1024, " - TRD Tracker reconstructed %d tracks (%d tracklets)", nTRDTracks, nTRDTracklets);
   }
-  GPUInfo("Output Tracks: %d (%d / %d / %d / %d clusters (fitted / attached / adjacent / total) - %s format)%s", nTracks, nAttachedClustersFitted, nAttachedClusters, nAdjacentClusters, nCls, GetProcessingSettings().createO2Output > 1 ? "O2" : "GPU", trdText);
+  GPUInfo("Output Tracks (%s): %d - Clusters: %d / %d / %d / %d / %d (attached / total / compressed / fitted / adjacent)%s", outputType, nTracks, nAttachedClusters, nCls, nCompressedClusters, nAttachedClustersFitted, nAdjacentClusters, trdText);
+}
+
+void GPUChainTracking::DumpOccupancyMap(std::ostream& out)
+{
+  const uint32_t* map = mInputsHost->mTPCClusterOccupancyMap;
+  out << "\nTPC Occupancy Map: total " << map[0] << ", bins " << (map[1] >> 16) << ", average " << (map[1] & 0xFFFF) << ", entries " << mInputsHost->mTPCClusterOccupancyMapSize << "\n";
+  for (uint32_t i = 0; i < mInputsHost->mTPCClusterOccupancyMapSize; i++) {
+    out << map[2 + i] << (i % 100 == 99 ? "\n" : " ");
+  }
+  out << "\n";
+}
+
+void GPUChainTracking::DumpFinalOutput()
+{
+  std::ostream& out = *mDebugFile;
+  out << "\n\nFinal Output\n";
+  if (mSubOutputControls[GPUTrackingOutputs::getIndex(&GPUTrackingOutputs::tpcOccupancyMap)] && mInputsHost->mTPCClusterOccupancyMap) {
+    DumpOccupancyMap(out);
+  }
+  if (mIOPtrs.clustersNative) {
+    DumpClusters(out, mIOPtrs.clustersNative);
+  }
+  if (mIOPtrs.mergedTracks && GetProcessingSettings().createO2Output <= 1) {
+    processors()->tpcMerger.DumpFinal(out);
+  }
+  if (mIOPtrs.outputTracksTPCO2 && GetProcessingSettings().createO2Output) {
+    processors()->tpcMerger.DumpFinalO2(out);
+  }
+  if (mIOPtrs.mergedTrackHitStates && GetProcessingSettings().outputSharedClusterMap && mIOPtrs.clustersNative) {
+    out << "\nTPC Shared Cluster Map\n";
+    for (uint32_t i = 0; i < mIOPtrs.clustersNative->nClustersTotal; i++) {
+      out << (int32_t)mIOPtrs.mergedTrackHitStates[i] << (i % 100 == 99 ? "\n" : " ");
+    }
+    out << "\n";
+  }
+  if ((GetRecoSteps() & RecoStep::TPCCompression) && mIOPtrs.tpcCompressedClusters) {
+    processors()->tpcCompressor.DumpCompressedClusters(out);
+  }
 }
 
 void GPUChainTracking::OutputSanityCheck()

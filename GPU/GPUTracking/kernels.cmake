@@ -45,7 +45,8 @@ o2_gpu_add_kernel("GPUTPCSectorDebugSortKernels, hitData"                 "= TPC
 o2_gpu_add_kernel("GPUTPCSectorDebugSortKernels, startHits"               "= TPCTRACKER")
 o2_gpu_add_kernel("GPUTPCSectorDebugSortKernels, sectorTracks"            "= TPCTRACKER")
 o2_gpu_add_kernel("GPUTPCGlobalDebugSortKernels, clearIds"                "= TPCMERGER"                                           NO int8_t parameter)
-o2_gpu_add_kernel("GPUTPCGlobalDebugSortKernels, sectorTracks"            "= TPCMERGER"                                           NO int8_t parameter)
+o2_gpu_add_kernel("GPUTPCGlobalDebugSortKernels, sectorTracks1"           "= TPCMERGER"                                           NO int8_t parameter)
+o2_gpu_add_kernel("GPUTPCGlobalDebugSortKernels, sectorTracks2"           "= TPCMERGER"                                           NO int8_t parameter)
 o2_gpu_add_kernel("GPUTPCGlobalDebugSortKernels, mergedTracks1"           "= TPCMERGER"                                           NO int8_t parameter)
 o2_gpu_add_kernel("GPUTPCGlobalDebugSortKernels, mergedTracks2"           "= TPCMERGER"                                           NO int8_t parameter)
 o2_gpu_add_kernel("GPUTPCGlobalDebugSortKernels, borderTracks"            "= TPCMERGER"                                           NO int8_t parameter)
@@ -55,10 +56,10 @@ o2_gpu_add_kernel("GPUTPCGMMergerTrackFit, def"                           "GPUTP
 o2_gpu_add_kernel("GPUTPCGMMergerTrackFit, rebuild"                       "GPUTPCGMMergerGPU TPCMERGER TPCTRACKER MATLUT TPCDEDX" LB)
 o2_gpu_add_kernel("GPUTPCGMMergerTrackFit, retry"                         "GPUTPCGMMergerGPU TPCMERGER TPCTRACKER MATLUT TPCDEDX" LB)
 o2_gpu_add_kernel("GPUTPCGMMergerFollowLoopers"                           "GPUTPCGMMergerGPU TPCMERGER TPCTRACKER MATLUT"         LB)
+o2_gpu_add_kernel("GPUTPCGMMergerFollowExtrapolation"                     "GPUTPCGMMergerGPU TPCMERGER TPCTRACKER MATLUT TPCDEDX" LB)
 o2_gpu_add_kernel("GPUTPCGMMergerUnpackResetIds"                          "GPUTPCGMMergerGPU TPCMERGER"                           LB int32_t iSector)
 o2_gpu_add_kernel("GPUTPCGMMergerSectorRefit"                             "GPUTPCGMMergerGPU TPCMERGER MATLUT"                    LB int32_t iSector)
 o2_gpu_add_kernel("GPUTPCGMMergerUnpackGlobal"                            "GPUTPCGMMergerGPU TPCMERGER"                           LB int32_t iSector)
-o2_gpu_add_kernel("GPUTPCGMMergerUnpackSaveNumber"                        "GPUTPCGMMergerGPU TPCMERGER"                           NO int32_t id)
 o2_gpu_add_kernel("GPUTPCGMMergerResolve, step0"                          "GPUTPCGMMergerGPU TPCMERGER"                           LB)
 o2_gpu_add_kernel("GPUTPCGMMergerResolve, step1"                          "GPUTPCGMMergerGPU TPCMERGER"                           LB)
 o2_gpu_add_kernel("GPUTPCGMMergerResolve, step2"                          "GPUTPCGMMergerGPU TPCMERGER"                           LB)
@@ -150,6 +151,8 @@ o2_gpu_kernel_add_parameter(NEIGHBOURS_FINDER_MAX_NNEIGHUP            # Number o
                             TRACKLET_SELECTOR_HITS_REG_SIZE           # Number of hits to cache in shared memory in tracklet selector
                             ALTERNATE_BORDER_SORT                     # Use alternative border sort approach [0/1]
                             SORT_BEFORE_FIT                           # Sort tracks after length to reduce warp serialization [0/1]
+                            UNIFIED_MEM_SORT_ON_HOST                  # Run the sorts on the host, on the memory shared with the GPU [0/1]
+                            UNIFIED_MEM_MERGE_BORDERS_ON_HOST         # Run the candidate search of the border merging on the host, on the memory shared with the GPU [0/1]
                             NO_ATOMIC_PRECHECK                        # Skip atomic precheck to reduce posterior synchronization [0/1]
                             COMP_GATHER_KERNEL                        # Default kernel to use for Compression Gather Operation [0 - 4]
                             COMP_GATHER_MODE                          # TPC Compression Gather Mode [0 - 3]

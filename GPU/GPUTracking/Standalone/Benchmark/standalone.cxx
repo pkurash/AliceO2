@@ -59,6 +59,8 @@
 #include <future>
 #include <atomic>
 #include <vector>
+#include <map>
+#include <sstream>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -94,6 +96,7 @@ std::unique_ptr<GPUDisplayFrontendInterface> eventDisplay;
 std::unique_ptr<GPUReconstructionTimeframe> tf;
 int32_t nEventsInDirectory = 0;
 std::atomic<uint32_t> nIteration, nIterationEnd;
+bool benchmark = false, benchmarkGPU = false; // From configStandalone.benchmark
 
 std::vector<GPUTrackingInOutPointers> ioPtrEvents;
 std::vector<GPUChainTracking::InOutMemory> ioMemEvents;
@@ -116,6 +119,47 @@ int32_t ReadConfiguration(int argc, char** argv)
   if (configStandalone.printSettings > 1) {
     printf("Config Dump before ReadConfiguration\n");
     qConfig::qConfigPrint();
+  }
+  benchmark = configStandalone.benchmark && configStandalone.benchmark[0];
+  if (benchmark) { // comes first, affects below options
+    std::istringstream benchmarkStream(configStandalone.benchmark);
+    std::string mode, dev, timing;
+    std::getline(std::getline(std::getline(benchmarkStream, mode, '-'), dev, '-'), timing);
+    const bool gpu = benchmarkGPU = dev == "gpu", kernel = timing == "kernel";
+    const bool nSet = configStandalone.nEvents != -1 && configStandalone.nEvents != configStandalone.StartEvent + 1;
+    const bool pipeline = gpu && (mode == "sync" || mode == "combined") && !kernel;
+    const int32_t iterations = nSet ? configStandalone.nEvents - configStandalone.StartEvent : configStandalone.runs;
+    const std::pair<bool, const char*> checks[] = {
+      {(mode != "sync" && mode != "async" && mode != "combined" && mode != "alldetectors") || (!gpu && dev != "cpu") || (!kernel && timing != "wall"), "format must be [sync|async|combined|alldetectors]-[gpu|cpu]-[wall|kernel]"},
+      {(configStandalone.testSync && mode != "sync") || (configStandalone.testAsync && mode != "async") || configStandalone.testSyncAsync, "--sync / --async / --syncAsync contradict the mode"},
+      {configStandalone.recoSteps != -1, "--recoSteps must not be set"},
+      {configStandalone.proc.debugLevel != -1 && configStandalone.proc.debugLevel != kernel, "--debug contradicts the timing mode"},
+      {!nSet && configStandalone.runs == 1, "-n or --runs required"},
+      {nSet && configStandalone.runs != 1 && configStandalone.runs != iterations, "-n (minus -s) and --runs differ"},
+      {iterations < (pipeline ? 10 : 5), "at least 5 iterations needed, 10 with double pipeline"}};
+    for (const auto& [failed, msg] : checks) {
+      if (failed) {
+        printf("Invalid --benchmark %s: %s\n", configStandalone.benchmark, msg);
+        return 1;
+      }
+    }
+    configStandalone.testSync = mode == "sync";
+    configStandalone.testAsync = mode == "async";
+    configStandalone.runGPU = gpu ? 2 : 0;
+    configStandalone.runGPUforce = true;
+    configStandalone.runTRD = mode == "alldetectors" ? 1 : (mode == "async" ? configStandalone.runTRD : 0);
+    configStandalone.timeFrameTime = !kernel;
+    configStandalone.proc.debugLevel = kernel;
+    configStandalone.proc.debugSilent = 1;
+    configStandalone.proc.doublePipeline = pipeline;
+    if (gpu) {
+      configStandalone.proc.forceMemoryPoolSize = configStandalone.proc.forceMemoryPoolSize == 1 ? 12000000000 : configStandalone.proc.forceMemoryPoolSize;
+      configStandalone.inputcontrolmem = configStandalone.inputcontrolmem ? configStandalone.inputcontrolmem : 6000000000;
+      configStandalone.outputcontrolmem = configStandalone.outputcontrolmem ? configStandalone.outputcontrolmem : 10000000000;
+    }
+    configStandalone.runs = nSet && !pipeline ? 1 : iterations;
+    configStandalone.nEvents = nSet ? configStandalone.nEvents : configStandalone.StartEvent + 1;
+    configStandalone.preloadEvents |= nSet && pipeline;
   }
   if (configStandalone.proc.debugLevel == -1) {
     configStandalone.proc.debugLevel = 0;
@@ -204,8 +248,16 @@ int32_t ReadConfiguration(int argc, char** argv)
     return 1;
   }
 #endif
+  if (configStandalone.setO2Settings && configStandalone.runGPU && !(configStandalone.testAsync || configStandalone.testSyncAsync)) {
+    configStandalone.proc.rtc.enable = 1;
+    configStandalone.proc.doublePipeline = 1;
+  }
   if (configStandalone.proc.doublePipeline && configStandalone.testSyncAsync) {
     printf("Cannot run asynchronous processing with double pipeline\n");
+    return 1;
+  }
+  if (configStandalone.dumpEvents == 2 && !configStandalone.testSyncAsync) {
+    printf("dumpEvents 2 requires syncAsync\n");
     return 1;
   }
   if (configStandalone.testSyncAsyncMC) {
@@ -266,7 +318,9 @@ int32_t ReadConfiguration(int argc, char** argv)
         printf("setO2Settings requires the usage of --inputMemory and --outputMemory as in O2\n");
         return 1;
       }
-      configStandalone.proc.forceHostMemoryPoolSize = 1024 * 1024 * 1024;
+      if (configStandalone.proc.forceHostMemoryPoolSize < 1024) {
+        configStandalone.proc.forceHostMemoryPoolSize = 1024 * 1024 * 1024;
+      }
     }
     configStandalone.rec.tpc.trackReferenceX = 83;
     configStandalone.proc.outputSharedClusterMap = 1;
@@ -274,10 +328,10 @@ int32_t ReadConfiguration(int argc, char** argv)
     configStandalone.QA.clusterRejectionHistograms = 1;
     configStandalone.proc.tpcIncreasedMinClustersPerRow = 500000;
     configStandalone.proc.ignoreNonFatalGPUErrors = 1;
-    // TODO: rundEdx=1
-    // GPU_proc.qcRunFraction=$TPC_TRACKING_QC_RUN_FRACTION;"
-    // [[ $CTFINPUT == 1 ]] && GPU_CONFIG_KEY+="GPU_proc.tpcInputWithClusterRejection=1;"
-    // double pipeline / rtc
+    if (configStandalone.testSync && configStandalone.rundEdx == -1) {
+      configStandalone.rundEdx = 1;
+      configStandalone.proc.qcRunFraction = 0.f;
+    }
   }
 
   if (configStandalone.outputcontrolmem) {
@@ -307,8 +361,8 @@ int32_t ReadConfiguration(int argc, char** argv)
       configStandalone.gpuType = "HIP";
     } else if (GPUReconstruction::CheckInstanceAvailable(GPUReconstruction::DeviceType::OCL, configStandalone.proc.debugLevel >= 2)) {
       configStandalone.gpuType = "OCL";
-    } else if (GPUReconstruction::CheckInstanceAvailable(GPUReconstruction::DeviceType::OCL, configStandalone.proc.debugLevel >= 2)) {
-      configStandalone.gpuType = "OCL";
+    } else if (GPUReconstruction::CheckInstanceAvailable(GPUReconstruction::DeviceType::METAL, configStandalone.proc.debugLevel >= 2)) {
+      configStandalone.gpuType = "METAL";
     } else {
       if (configStandalone.runGPU > 1 && configStandalone.runGPUforce) {
         printf("No GPU backend / device found, running on CPU is disabled due to runGPUforce\n");
@@ -400,6 +454,10 @@ int32_t SetupReconstruction()
   recSet = configStandalone.rec;
   procSet = configStandalone.proc;
   GPURecoStepConfiguration steps;
+
+  if (configStandalone.setO2Settings && grp.doCompClusterDecode) {
+    procSet.tpcInputWithClusterRejection = 1;
+  }
 
   if (configStandalone.solenoidBzNominalGPU != -1e6f) {
     grp.solenoidBzNominalGPU = configStandalone.solenoidBzNominalGPU;
@@ -498,7 +556,7 @@ int32_t SetupReconstruction()
   GPURecoStepConfiguration stepsAsync = steps;
 
   // Set settings for synchronous
-  GPUChainTracking::ApplySyncSettings(procSet, recSet, steps.steps, (configStandalone.testSyncAsync || configStandalone.testSync) && !configStandalone.testSyncAsyncNoSyncSettings, configStandalone.rundEdx);
+  GPUChainTracking::ApplySyncSettings(procSet, recSet, steps.steps, (configStandalone.testSyncAsync && !configStandalone.testSyncAsyncNoSyncSettings) || configStandalone.testSync, configStandalone.testAsync && !configStandalone.testSyncAsync, configStandalone.rundEdx);
   int32_t runAsyncQA = procSet.runQA && !configStandalone.testSyncAsyncQcInSync ? procSet.runQA : 0;
   if (configStandalone.testSyncAsync) {
     procSet.eventDisplay = nullptr;
@@ -510,6 +568,8 @@ int32_t SetupReconstruction()
   const auto finalizeSteps = [](GPURecoStepConfiguration& stepsCfg, GPUSettingsProcessing& procCfg) {
     if (configStandalone.recoSteps >= 0) {
       stepsCfg.steps &= configStandalone.recoSteps;
+    } else {
+      stepsCfg.steps.setBits(gpudatatypes::RecoStep::TPCTriggerHandling, stepsCfg.steps.isSet(gpudatatypes::RecoStep::TPCClusterFinding));
     }
     if (configStandalone.recoStepsGPU >= 0) {
       stepsCfg.stepsGPUMask &= configStandalone.recoStepsGPU;
@@ -532,7 +592,7 @@ int32_t SetupReconstruction()
   if (configStandalone.proc.doublePipeline) {
     recPipeline->SetSettings(&grp, &recSet, &procSet, &steps);
   }
-  if (configStandalone.testSyncAsync) { // TODO: Add --async mode / flag
+  if (configStandalone.testSyncAsync) {
     // Set settings for asynchronous
     stepsAsync.steps.setBits(gpudatatypes::RecoStep::TPCDecompression, true);
     stepsAsync.steps.setBits(gpudatatypes::RecoStep::TPCdEdx, true);
@@ -548,11 +608,30 @@ int32_t SetupReconstruction()
     if (recSetAsync.tpc.rejectionStrategy >= GPUSettings::RejectionStrategyB) {
       procSetAsync.tpcInputWithClusterRejection = 1;
     }
-    recSetAsync.tpc.disableMarkAdjacent = 0xFF;
-    recSetAsync.maxTrackQPtB5 = CAMath::Min(recSetAsync.maxTrackQPtB5, recSetAsync.tpc.rejectQPtB5);
-    GPUChainTracking::ApplySyncSettings(procSetAsync, recSetAsync, stepsAsync.steps, false, configStandalone.rundEdx);
+    GPUChainTracking::ApplySyncSettings(procSetAsync, recSetAsync, stepsAsync.steps, false, true, configStandalone.rundEdx);
     finalizeSteps(stepsAsync, procSetAsync);
     recAsync->SetSettings(&grp, &recSetAsync, &procSetAsync, &stepsAsync);
+  }
+
+  const auto setupTriggerOutput = [](GPUChainTracking* chain) {
+    struct TriggerOutput {
+      GPUOutputControl control;
+      std::vector<char> buffer;
+    };
+    static std::map<GPUChainTracking*, std::unique_ptr<TriggerOutput>> outputs;
+    if (chain && chain->GetRecoSteps().isSet(gpudatatypes::RecoStep::TPCTriggerHandling)) {
+      auto& out = *(outputs[chain] = std::make_unique<TriggerOutput>());
+      out.control.set([&out](size_t size) -> void* {
+        if (out.buffer.size() < size) {
+          out.buffer.resize(size);
+        }
+        return out.buffer.data();
+      });
+      chain->SetSubOutputControl(GPUTrackingOutputs::getIndex(&GPUTrackingOutputs::tpcTriggerWords), &out.control);
+    }
+  };
+  for (GPUChainTracking* chain : {chainTracking, chainTrackingAsync, chainTrackingPipeline}) {
+    setupTriggerOutput(chain);
   }
 
   if (configStandalone.outputcontrolmem) {
@@ -636,6 +715,10 @@ int32_t LoadEvent(int32_t iEvent, int32_t x)
       return 1;
     }
   }
+  if (benchmark && ((configStandalone.testAsync ? !chainTracking->mIOPtrs.tpcCompressedClusters : !chainTracking->mIOPtrs.tpcZS) || (configStandalone.runTRD > 0 && !chainTracking->mIOPtrs.nTRDTracklets))) {
+    printf("Benchmark needs ZS raw input for sync / combined / alldetectors, compressed clusters for async, and TRD tracklets for alldetectors\n");
+    return 1;
+  }
   bool encodeZS = configStandalone.encodeZS == -1 ? (chainTracking->mIOPtrs.tpcPackedDigits && !chainTracking->mIOPtrs.tpcZS) : (bool)configStandalone.encodeZS;
   bool zsFilter = configStandalone.zsFilter == -1 ? (!encodeZS && chainTracking->mIOPtrs.tpcPackedDigits && !chainTracking->mIOPtrs.tpcZS) : (bool)configStandalone.zsFilter;
   if (encodeZS || zsFilter) {
@@ -707,7 +790,10 @@ int32_t RunBenchmark(GPUReconstruction* recUse, GPUChainTracking* chainTrackingU
       printf("Run %d (thread %d)\n", iteration + 1, threadId);
     }
     if (configStandalone.runsInit > 0 && configStandalone.proc.debugCSV.empty()) {
-      recUse->SetResetTimers(iRun < configStandalone.runsInit);
+      recUse->SetResetTimers(iRun + (benchmark ? iEvent - configStandalone.StartEvent : 0) < configStandalone.runsInit);
+    }
+    if (benchmark && !configStandalone.proc.doublePipeline) {
+      recUse->SetDebugLevelTmp(-100, iteration != runs - 1 || iEvent != configStandalone.nEvents - 1);
     }
     if (configStandalone.outputcontrolmem) {
       recUse->SetOutputControl(threadId ? outputmemoryPipeline.get() : outputmemory.get(), configStandalone.outputcontrolmem);
@@ -768,6 +854,17 @@ int32_t RunBenchmark(GPUReconstruction* recUse, GPUChainTracking* chainTrackingU
       if (configStandalone.testSyncAsyncMC) {
         chainTrackingAsync->GenerateCompressionMCLabels(*chainTracking);
       }
+      if (configStandalone.dumpEvents == 2 && iRun == 0) {
+        char fname[1024];
+        snprintf(fname, 1024, "event.%d.dump", iEvent - configStandalone.StartEvent);
+        chainTrackingAsync->DumpData(fname);
+        if (iEvent == configStandalone.StartEvent) {
+          GPUSettingsGRP grpAsync = recAsync->GetGRPSettings();
+          grpAsync.needsClusterer = 0;
+          grpAsync.doCompClusterDecode = 1;
+          recAsync->DumpSettings("", &grpAsync);
+        }
+      }
       if (configStandalone.runsInit > 0 && configStandalone.proc.debugCSV.empty()) {
         recAsync->SetResetTimers(iRun < configStandalone.runsInit);
       }
@@ -777,9 +874,7 @@ int32_t RunBenchmark(GPUReconstruction* recUse, GPUChainTracking* chainTrackingU
       }
       recAsync->ClearAllocatedMemory();
     }
-    if (!configStandalone.proc.doublePipeline) {
-      recUse->ClearAllocatedMemory();
-    }
+    recUse->ClearAllocatedMemory();
 
     if (tmpRetVal == GPUReconstruction::retValValue::retDoExit) {
       configStandalone.continueOnError = 0; // Forced exit from event display loop
@@ -831,6 +926,13 @@ int32_t main(int argc, char** argv)
     printf("Error initializing GPUReconstruction\n");
     return 1;
   }
+  if (benchmark && rec->IsGPU() != benchmarkGPU) {
+    printf("Invalid --benchmark %s: device type contradicts the benchmark\n", configStandalone.benchmark);
+    return 1;
+  }
+  if (benchmark && benchmarkGPU && rec->backendSupportsRTC()) {
+    configStandalone.proc.rtc.enable = configStandalone.proc.rtc.cacheOutput = true;
+  }
   rec->SetDebugLevelTmp(configStandalone.proc.debugLevel);
   chainTracking = rec->AddChain<GPUChainTracking>();
   if (configStandalone.testSyncAsync) {
@@ -860,11 +962,6 @@ int32_t main(int argc, char** argv)
 
   if (SetupReconstruction()) {
     return 1;
-  }
-
-  std::unique_ptr<std::thread> pipelineThread;
-  if (configStandalone.proc.doublePipeline) {
-    pipelineThread.reset(new std::thread([]() { rec->RunPipelineWorker(); }));
   }
 
   if (configStandalone.seed == -1) {
@@ -904,6 +1001,9 @@ int32_t main(int argc, char** argv)
     if (nEvents == -1 || nEvents > nEventsInDirectory) {
       if (nEvents >= 0) {
         printf("Only %d events available in directory %s (%d events requested)\n", nEventsInDirectory, eventsDir.c_str(), nEvents);
+        if (benchmark) {
+          return 1;
+        }
       }
       nEvents = nEventsInDirectory;
     }
@@ -921,13 +1021,21 @@ int32_t main(int argc, char** argv)
     printf("Preloading events%s", configStandalone.proc.debugLevel >= 2 ? "\n" : "");
     fflush(stdout);
     for (int32_t i = 0; i < nEvents - configStandalone.StartEvent; i++) {
-      LoadEvent(configStandalone.StartEvent + i, i);
+      if (LoadEvent(configStandalone.StartEvent + i, i)) {
+        return 1;
+      }
       printf(configStandalone.proc.debugLevel >= 2 ? "Loading event %d\n" : " %d", i + configStandalone.StartEvent);
       fflush(stdout);
     }
     printf("\n");
   }
 
+  std::unique_ptr<std::thread> pipelineThread;
+  if (configStandalone.proc.doublePipeline) {
+    pipelineThread.reset(new std::thread([]() { rec->RunPipelineWorker(); }));
+  }
+
+  int32_t retVal = 1;
   for (int32_t iRunOuter = 0; iRunOuter < configStandalone.runs2; iRunOuter++) {
     if (configStandalone.QA.inputHistogramsOnly) {
       chainTracking->ForceInitQA();
@@ -956,7 +1064,7 @@ int32_t main(int argc, char** argv)
         if (LoadEvent(iEvent, 0)) {
           goto breakrun;
         }
-        if (configStandalone.dumpEvents) {
+        if (configStandalone.dumpEvents == 1) {
           char fname[1024];
           snprintf(fname, 1024, "event.%d.dump", nEventsProcessed);
           chainTracking->DumpData(fname);
@@ -1010,7 +1118,7 @@ int32_t main(int argc, char** argv)
       }
       nEventsProcessed++;
 
-      if (configStandalone.timeFrameTime) {
+      if (configStandalone.timeFrameTime) { // TODO: Update output and computation
         double nClusters = chainTracking->GetProcessors()->tpcMerger.NClusters();
         if (nClusters > 0) {
           const int32_t nOrbits = 32;
@@ -1042,6 +1150,7 @@ int32_t main(int argc, char** argv)
       printf("Total: %zu clusters, %zu tracks\n", nClustersTotal, nTracksTotal);
     }
   }
+  retVal = 0;
 
 breakrun:
   if (rec->GetProcessingSettings().memoryAllocationStrategy == GPUMemoryResource::ALLOCATION_GLOBAL) {
@@ -1062,9 +1171,6 @@ breakrun:
   }
 
   rec->Finalize();
-  if (configStandalone.testSyncAsync) {
-    recAsync->Finalize();
-  }
   if (configStandalone.outputcontrolmem && rec->IsGPU()) {
     if (rec->unregisterMemoryForGPU(outputmemory.get()) || (configStandalone.proc.doublePipeline && recPipeline->unregisterMemoryForGPU(outputmemoryPipeline.get()))) {
       printf("Error unregistering memory\n");
@@ -1076,5 +1182,5 @@ breakrun:
     printf("Press a key to exit!\n");
     getchar();
   }
-  return (0);
+  return retVal;
 }

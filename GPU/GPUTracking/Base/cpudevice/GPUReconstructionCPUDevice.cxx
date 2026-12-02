@@ -101,7 +101,7 @@ int32_t GPUReconstructionCPUDevice::InitDevice_Runtime()
       GPUError("CPUDevice memory allocation error (trying %ld bytes device / %ld bytes host memory)", (int64_t)mDeviceMemorySize, (int64_t)mHostMemorySize);
       return 1;
     }
-    mDeviceMemoryBase = mInternals->deviceMemory;
+    mDeviceMemoryBase = mDeviceMemoryHostView = mInternals->deviceMemory;
     mHostMemoryBase = mInternals->hostMemory;
     mDeviceConstantMem = (GPUConstantMem*)mInternals->constantMemory;
     if (GetProcessingSettings().debugLevel >= 1) {
@@ -158,7 +158,7 @@ int32_t GPUReconstructionCPUDevice::ExitDevice_Runtime()
     mInternals->deviceMemory = mInternals->hostMemory = mInternals->constantMemory = nullptr;
     GPUInfo("CPUDevice Uninitialized");
   }
-  mDeviceMemoryBase = nullptr;
+  mDeviceMemoryBase = mDeviceMemoryHostView = nullptr;
   mHostMemoryBase = nullptr;
   mDeviceConstantMem = nullptr;
 
@@ -339,7 +339,7 @@ int32_t GPUReconstructionCPUDevice::GPUDebug(const char* state, int32_t stream, 
     GPUError("CPUDevice Error while synchronizing (%s) (Stream %d)", state, stream);
     return 1;
   }
-  if (GetProcessingSettings().debugLevel >= 3) {
+  if (GetProcessingSettings().debugLevel >= 3 && !GetProcessingSettings().debugSilent) {
     GPUInfo("GPU Sync Done");
   }
   return 0;
@@ -445,8 +445,9 @@ template void GPUReconstructionProcessing::KernelInterface<GPUReconstructionCPUD
     }                                                                                                                                                                                                                                                 \
   }
 
-void GPUReconstructionCPUDevice::getRTCKernelCalls(std::vector<std::string>& kernels)
+void GPUReconstructionCPUDevice::getGPURTCBackendCode(std::vector<std::string>& kernels, std::vector<std::string>& macroDefinitions)
 {
+  internal::rtchelpers::getRTCMacroDefinitions(macroDefinitions);
 #define GPUCA_KRNL(...) kernels.emplace_back(GPUCA_M_STR(GPUCA_CPUDEVICE_KRNL_RTC(__VA_ARGS__)));
 #include "GPUReconstructionKernelList.h"
 #undef GPUCA_KRNL

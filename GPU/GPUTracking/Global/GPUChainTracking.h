@@ -94,7 +94,7 @@ class GPUChainTracking : public GPUChain
   void ClearErrorCodes(bool cpuOnly = false);
   int32_t DoQueuedUpdates(int32_t stream, bool updateSlave = true); // Forces doing queue calib updates, don't call when you are not sure you are allowed to do so!
   bool QARanForTF() const { return mFractionalQAEnabled; }
-  static void ApplySyncSettings(GPUSettingsProcessing& proc, GPUSettingsRec& rec, gpudatatypes::RecoStepField& steps, bool syncMode, int32_t dEdxMode = -2);
+  static void ApplySyncSettings(GPUSettingsProcessing& proc, GPUSettingsRec& rec, gpudatatypes::RecoStepField& steps, bool syncMode, bool asyncMode, int32_t dEdxMode = -2);
 
   // Structures for input and output data
   GPUTrackingInOutPointers& mIOPtrs;
@@ -106,8 +106,8 @@ class GPUChainTracking : public GPUChain
     InOutMemory& operator=(InOutMemory&&);
 
     std::unique_ptr<uint64_t[]> tpcZSpages;
-    std::unique_ptr<char[]> tpcZSpagesChar;        // Same as above, but as char (needed for reading dumps, but deprecated, since alignment can be wrong) // TODO: Fix alignment
-    std::unique_ptr<char[]> tpcCompressedClusters; // TODO: Fix alignment
+    std::unique_ptr<char[], alignedDeleter<char, alignof(uint64_t)>> tpcZSpagesChar; // Same as above, but as char (needed for reading dumps)
+    std::unique_ptr<char[], alignedDeleter<char, alignof(size_t)>> tpcCompressedClusters;
     std::unique_ptr<GPUTrackingInOutZS> tpcZSmeta;
     std::unique_ptr<GPUTrackingInOutZS::GPUTrackingInOutZSMeta> tpcZSmeta2;
     std::unique_ptr<o2::tpc::Digit[]> tpcDigits[NSECTORS];
@@ -243,7 +243,9 @@ class GPUChainTracking : public GPUChain
   void PrepareKernelDebugOutput();
   void PrintKernelDebugOutput();
   void PrintOutputStat();
+  void DumpFinalOutput();
   static void DumpClusters(std::ostream& out, const o2::tpc::ClusterNativeAccess* clusters);
+  void DumpOccupancyMap(std::ostream& out);
   static void DebugSortCompressedClusters(o2::tpc::CompressedClustersFlat* cls);
   void DoDebugRawDump();
 

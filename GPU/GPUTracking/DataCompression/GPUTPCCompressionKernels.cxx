@@ -24,6 +24,11 @@
 using namespace o2::gpu;
 using namespace o2::tpc;
 
+static_assert(GPUCA_GET_THREAD_COUNT(GPUCA_LB_GPUTPCCompressionGatherKernels_unbuffered) == GPUCA_GET_THREAD_COUNT(GPUCA_LB_GPUTPCCompressionGatherKernels_buffered32));
+static_assert(GPUCA_GET_THREAD_COUNT(GPUCA_LB_GPUTPCCompressionGatherKernels_unbuffered) == GPUCA_GET_THREAD_COUNT(GPUCA_LB_GPUTPCCompressionGatherKernels_buffered64));
+static_assert(GPUCA_GET_THREAD_COUNT(GPUCA_LB_GPUTPCCompressionGatherKernels_unbuffered) == GPUCA_GET_THREAD_COUNT(GPUCA_LB_GPUTPCCompressionGatherKernels_buffered128));
+static_assert(GPUCA_GET_THREAD_COUNT(GPUCA_LB_GPUTPCCompressionGatherKernels_unbuffered) == GPUCA_GET_THREAD_COUNT(GPUCA_LB_GPUTPCCompressionGatherKernels_multiBlock));
+
 template <>
 GPUdii() void GPUTPCCompressionKernels::Thread<GPUTPCCompressionKernels::step0attached>(int32_t nBlocks, int32_t nThreads, int32_t iBlock, int32_t iThread, GPUsharedref() GPUSharedMemory& smem, processorType& processors)
 {
@@ -34,7 +39,7 @@ GPUdii() void GPUTPCCompressionKernels::Thread<GPUTPCCompressionKernels::step0at
 
   int32_t myTrack = 0;
   for (uint32_t i = get_global_id(0); i < ioPtrs.nMergedTracks; i += get_global_size(0)) {
-    GPUbarrierWarp();
+    GPUbarrierWarpAlive();
     const GPUTPCGMMergedTrack& GPUrestrict() trk = ioPtrs.mergedTracks[i];
     if (!trk.OK()) {
       continue;
@@ -605,7 +610,8 @@ GPUdii() void GPUTPCCompressionGatherKernels::Thread<GPUTPCCompressionGatherKern
 
     uint32_t tracksOffset = calculateWarpOffsets(smem, compressor.mPtrs.nTrackClusters, trackStart, trackEnd, nWarps, iWarp, nLanes, iLane);
 
-    for (uint32_t i = trackStart; i < trackEnd; i += nLanes) {
+    for (uint32_t iTrk = 0; iTrk < tracksPerWarp; iTrk += nLanes) {
+      const uint32_t i = trackStart + iTrk;
       uint32_t nTrackClusters = 0;
       uint32_t srcOffset = 0;
 
@@ -615,8 +621,9 @@ GPUdii() void GPUTPCCompressionGatherKernels::Thread<GPUTPCCompressionGatherKern
       }
       smem.unbuffered.sizes[iWarp][iLane] = nTrackClusters;
       smem.unbuffered.srcOffsets[iWarp][iLane] = srcOffset;
+      GPUbarrierWarp();
 
-      uint32_t elems = (i + nLanes < trackEnd) ? nLanes : (trackEnd - i);
+      uint32_t elems = i < trackEnd ? CAMath::Min<uint32_t>(nLanes, trackEnd - i) : 0;
 
       for (uint32_t j = 0; j < elems; j++) {
         nTrackClusters = smem.unbuffered.sizes[iWarp][j];
@@ -636,6 +643,7 @@ GPUdii() void GPUTPCCompressionGatherKernels::Thread<GPUTPCCompressionGatherKern
 
         tracksOffset += nTrackClusters;
       }
+      GPUbarrierWarp();
     }
   }
 }
